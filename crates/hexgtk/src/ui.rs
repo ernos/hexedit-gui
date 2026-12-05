@@ -469,6 +469,25 @@ fn reveal_offset(state: &mut DocumentState, offset: u64) {
     }
 }
 
+/// Wire the vertical adjustment to the grid's top row.
+///
+/// `Adjustment::set_value` runs `value-changed` handlers synchronously, and the
+/// key/goto/reveal paths call it while `AppState::inner` is already mutably
+/// borrowed. Re-borrowing there panics inside the GTK signal trampoline (GTK
+/// callbacks cannot unwind, so the process aborts). Those call sites have
+/// already stored the new `top_row` themselves, so the handler only has to pick
+/// up values set by the user dragging the scrollbar and may skip while borrowed.
+fn connect_scroll_adjustment(state: &AppState, adjustment: &gtk::Adjustment, grid: &HexGrid) {
+    let inner = state.inner.clone();
+    let widget = grid.widget.clone();
+    adjustment.connect_value_changed(move |adjustment| {
+        if let Ok(mut state) = inner.try_borrow_mut() {
+            state.top_row = adjustment.value().max(0.0) as u64;
+        }
+        widget.queue_draw();
+    });
+}
+
 fn pattern_matches(data: &[u8], at: usize, pattern: &SearchPattern) -> bool {
     match pattern {
         SearchPattern::Ascii(bytes) => data
@@ -893,12 +912,7 @@ pub fn build_main_window_with_path(
         state.history_combo = Some(history_combo.clone());
     }
 
-    let state_for_scroll = app_state.clone();
-    let grid_for_scroll = grid.clone();
-    adjustment.connect_value_changed(move |adjustment| {
-        state_for_scroll.inner.borrow_mut().top_row = adjustment.value().max(0.0) as u64;
-        grid_for_scroll.queue_draw();
-    });
+    connect_scroll_adjustment(&app_state, &adjustment, &grid);
 
     let state_for_save = app_state.clone();
     let grid_for_save = grid.clone();
@@ -1325,7 +1339,14 @@ mod imp {
             let height = widget.height().max(1) as f32;
             let rect = gtk::graphene::Rect::new(0.0, 0.0, width, height);
             snapshot.push_clip(&rect);
-            let bg = widget.style_context().color();
+            // `style_context().color()` is the *foreground* (text) colour, and the
+            // hex/ASCII glyphs below are also drawn in the foreground colour. Filling
+            // the background with it made the bytes invisible. Use the theme's real
+            // background colour instead so the text stays visible in light and dark.
+            let bg = widget
+                .style_context()
+                .lookup_color("theme_bg_color")
+                .unwrap_or(gtk::gdk::RGBA::new(1.0, 1.0, 1.0, 1.0));
             snapshot.append_color(&bg, &rect);
 
             let state = self.app_state.borrow();
@@ -1587,6 +1608,10 @@ fn handle_key(
             set_status(&state, &format!("Edit failed: {error}"));
             return true;
         }
+        // Release the document lock before touching helpers that lock it again.
+        // `std::sync::Mutex` is not re-entrant, so keeping this guard alive across
+        // `update_edit_actions` deadlocks the GTK main thread on the next keystroke.
+        drop(document);
         state.nibble_high = !state.nibble_high;
         if state.nibble_high {
             state.caret = state.caret.saturating_add(1).min(file_len - 1);
@@ -1663,4 +1688,61 @@ fn handle_key(
     drop(state);
     widget.queue_draw();
     true
+}
+
+#[cfg(test)]
+mod edit_key_repro {
+    use super::*;
+
+    // Regression coverage for the two GTK re-entrancy crashes on the key path.
+    // Kept as a single test because GTK can only be initialized once per process
+    // and libtest gives every test its own thread. Needs a display (run under
+    // Xvfb in CI); skips cleanly when none is available.
+    #[test]
+    fn key_paths_do_not_deadlock_or_reborrow() {
+        if gtk::init().is_err() {
+            eprintln!("skipping: GTK display unavailable");
+            return;
+        }
+        let path = std::env::temp_dir().join(format!(
+            "hexforge-key-{}.bin",
+            std::process::id()
+        ));
+        let mut data = vec![0u8; 64];
+        data[0] = 0x61;
+        std::fs::write(&path, data).unwrap();
+        let state = AppState::new();
+        let grid = HexGrid::new(state.clone());
+        let adjustment = gtk::Adjustment::new(0.0, 0.0, 1.0, 1.0, 16.0, 1.0);
+        connect_scroll_adjustment(&state, &adjustment, &grid);
+        state.inner.borrow_mut().adjustment = Some(adjustment.clone());
+        state.open_path(path.clone(), &grid).unwrap();
+
+        // 1. Pressing a hex digit must not deadlock on the document mutex.
+        let handled = handle_key(&state, &grid.widget, gdk::Key::a, gdk::ModifierType::empty());
+        assert!(handled, "hex digit key should be handled");
+        let byte = state
+            .inner
+            .borrow()
+            .document
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .read_byte(0)
+            .unwrap();
+        assert_eq!(byte, 0xA1, "high nibble of 0x61 becomes 0xA1");
+
+        // 2. Revealing a lower row calls `set_value` while `inner` is borrowed;
+        //    the handler must not re-borrow (that panicked and aborted the app).
+        state.goto(20, &grid);
+        assert_eq!(state.inner.borrow().caret, 20);
+        assert_eq!(state.inner.borrow().top_row, 1);
+
+        // 3. A real scrollbar drag (no borrow held) must still update `top_row`.
+        adjustment.set_value(3.0);
+        assert_eq!(state.inner.borrow().top_row, 3);
+
+        std::fs::remove_file(&path).ok();
+    }
 }
