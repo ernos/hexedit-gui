@@ -86,10 +86,14 @@ const KEYBINDINGS: &[(&str, &str)] = &[
     ("Ctrl+Z", "Undo"),
     ("Ctrl+Y / Ctrl+Shift+Z", "Redo"),
     ("Ctrl+F", "Find"),
+    ("F3 / Shift+F3", "Next / previous search result"),
+    ("Count button/menu", "Count all matches (bounded list)"),
     ("Ctrl+G", "Go to offset"),
     ("Ctrl+C", "Copy selection as hex"),
     ("Ctrl+V", "Paste hex bytes (overwrite)"),
     ("Ctrl+A", "Select all"),
+    ("Ctrl+B", "Toggle bookmark at caret"),
+    ("F2 / Shift+F2", "Next / previous bookmark"),
     ("Arrows / PageUp / PageDown / Home / End", "Move caret"),
     ("Shift + navigation/click", "Extend selection"),
     ("Esc", "Clear selection/highlight"),
@@ -160,6 +164,11 @@ struct DocumentState {
     search_history: Vec<String>,
     search_results: Vec<u64>,
     search_result_index: usize,
+    search_results_query: Option<String>,
+    search_result_label: Option<Label>,
+    bookmarks: Vec<u64>,
+    inspector_label: Option<Label>,
+    bookmarks_label: Option<Label>,
     worker_generation: u64,
     cancel: Option<Arc<AtomicBool>>,
 }
@@ -197,6 +206,11 @@ impl AppState {
                 search_history: Vec::new(),
                 search_results: Vec::new(),
                 search_result_index: 0,
+                search_results_query: None,
+                search_result_label: None,
+                bookmarks: Vec::new(),
+                inspector_label: None,
+                bookmarks_label: None,
                 worker_generation: 0,
                 cancel: None,
             })),
@@ -294,6 +308,7 @@ impl AppState {
         set_status(&state, "Undo");
         drop(state);
         grid.queue_draw();
+        self.refresh_inspector();
         Ok(())
     }
 
@@ -317,6 +332,7 @@ impl AppState {
         set_status(&state, "Redo");
         drop(state);
         grid.queue_draw();
+        self.refresh_inspector();
         Ok(())
     }
 
@@ -354,6 +370,7 @@ impl AppState {
         );
         drop(state);
         grid.queue_draw();
+        self.refresh_inspector();
         Ok(())
     }
 
@@ -371,6 +388,10 @@ impl AppState {
             state.top_row = 0;
             state.caret = 0;
             state.highlighter = None;
+            state.search_results.clear();
+            state.search_result_index = 0;
+            state.search_results_query = None;
+            state.bookmarks.clear();
             state.worker_generation = state.worker_generation.wrapping_add(1);
             if let Some(adjustment) = &state.adjustment {
                 let page = state.visible_rows.max(1) as f64;
@@ -385,6 +406,8 @@ impl AppState {
             );
         }
         grid.queue_draw();
+        self.refresh_inspector();
+        self.refresh_result_label();
         Ok(())
     }
 
@@ -410,6 +433,7 @@ impl AppState {
         );
         drop(state);
         grid.queue_draw();
+        self.refresh_inspector();
     }
 
     fn cancel_search(&self) {
@@ -508,12 +532,24 @@ impl AppState {
                             } else {
                                 String::new()
                             };
-                            set_status(&state, &format!("{} matches{}", result.count, suffix));
+                            let total = result.hits.len();
+                            let shown = if result.count == 0 {
+                                "0/0".to_string()
+                            } else {
+                                format!("1/{total}")
+                            };
+                            set_status(
+                                &state,
+                                &format!("{} matches{}{}", result.count, suffix, if total > 0 { " — use Next/Prev to navigate results" } else { "" }),
+                            );
                             state.search_results = result.hits.clone();
                             state.search_result_index = 0;
                             state.highlighter = result.hits.first().copied();
                             if let Some(offset) = result.hits.first().copied() {
                                 reveal_offset(&mut state, offset);
+                            }
+                            if let Some(label) = &state.search_result_label {
+                                label.set_text(&shown);
                             }
                         }
                         Err(error) if error.contains("cancelled") => {
@@ -523,6 +559,7 @@ impl AppState {
                     }
                     drop(state);
                     widget.queue_draw();
+                    handle.refresh_inspector();
                 }
                 glib::ControlFlow::Break
             }
@@ -557,6 +594,13 @@ impl AppState {
 
     fn count_matches(&self, pattern: SearchPattern, query: &str, grid: &HexGrid) {
         self.remember_search(query);
+        {
+            let mut state = self.inner.borrow_mut();
+            state.search_results.clear();
+            state.search_result_index = 0;
+            state.search_results_query = Some(query.trim().to_string());
+        }
+        self.refresh_result_label();
         self.search(pattern, grid, SearchDirection::Forward, false, true);
     }
 
@@ -942,6 +986,137 @@ impl AppState {
         drop(state);
         grid.widget.queue_draw();
     }
+
+    fn refresh_inspector(&self) {
+        let (document, caret, file_len, inspector_label, bookmarks, bookmarks_label) = {
+            let state = self.inner.borrow();
+            (
+                state.document.clone(),
+                state.caret,
+                state.file_len,
+                state.inspector_label.clone(),
+                state.bookmarks.clone(),
+                state.bookmarks_label.clone(),
+            )
+        };
+        let text = inspector_text(document.as_ref(), caret, file_len);
+        if let Some(label) = inspector_label {
+            label.set_text(&text);
+        }
+        let btext = bookmarks_text(&bookmarks, caret);
+        if let Some(label) = bookmarks_label {
+            label.set_text(&btext);
+        }
+    }
+
+    fn refresh_result_label(&self) {
+        let state = self.inner.borrow();
+        let text = if state.search_results.is_empty() {
+            "0/0".to_string()
+        } else {
+            format!("{}/{}", state.search_result_index + 1, state.search_results.len())
+        };
+        if let Some(label) = &state.search_result_label {
+            label.set_text(&text);
+        }
+    }
+
+    fn toggle_bookmark(&self) {
+        let mut state = self.inner.borrow_mut();
+        if state.file_len == 0 {
+            set_status(&state, "Open a file before bookmarking");
+            return;
+        }
+        let caret = state.caret;
+        if let Some(pos) = state.bookmarks.iter().position(|&o| o == caret) {
+            state.bookmarks.remove(pos);
+            set_status(&state, &format!("Bookmark removed at 0x{caret:X}"));
+        } else {
+            state.bookmarks.push(caret);
+            state.bookmarks.sort_unstable();
+            state.bookmarks.dedup();
+            set_status(&state, &format!("Bookmark added at 0x{caret:X}"));
+        }
+        drop(state);
+        self.refresh_inspector();
+    }
+
+    fn goto_bookmark(&self, direction: SearchDirection, grid: &HexGrid) {
+        let mut state = self.inner.borrow_mut();
+        if state.bookmarks.is_empty() {
+            set_status(&state, "No bookmarks");
+            return;
+        }
+        let caret = state.caret;
+        let target = match direction {
+            SearchDirection::Forward => state
+                .bookmarks
+                .iter()
+                .copied()
+                .find(|&o| o > caret)
+                .or_else(|| state.bookmarks.first().copied()),
+            SearchDirection::Backward => state
+                .bookmarks
+                .iter()
+                .copied()
+                .rev()
+                .find(|&o| o < caret)
+                .or_else(|| state.bookmarks.last().copied()),
+        };
+        if let Some(offset) = target {
+            reveal_offset(&mut state, offset);
+            let idx = state.bookmarks.iter().position(|&o| o == offset).unwrap_or(0) + 1;
+            let total = state.bookmarks.len();
+            set_status(&state, &format!("Bookmark {idx}/{total} at 0x{offset:X}"));
+        }
+        drop(state);
+        grid.widget.queue_draw();
+        self.refresh_inspector();
+    }
+
+    fn clear_bookmarks(&self) {
+        let mut state = self.inner.borrow_mut();
+        state.bookmarks.clear();
+        set_status(&state, "Bookmarks cleared");
+        drop(state);
+        self.refresh_inspector();
+    }
+
+    fn goto_search_result(&self, direction: SearchDirection, grid: &HexGrid) {
+        let mut state = self.inner.borrow_mut();
+        if state.search_results.is_empty() {
+            return;
+        }
+        let total = state.search_results.len();
+        state.search_result_index = match direction {
+            SearchDirection::Forward => (state.search_result_index + 1) % total,
+            SearchDirection::Backward => {
+                if state.search_result_index == 0 { total - 1 } else { state.search_result_index - 1 }
+            }
+        };
+        let offset = state.search_results[state.search_result_index];
+        state.highlighter = Some(offset);
+        reveal_offset(&mut state, offset);
+        let idx = state.search_result_index + 1;
+        set_status(&state, &format!("Match {idx}/{total} at 0x{offset:X}"));
+        let label_text = format!("{idx}/{total}");
+        let label = state.search_result_label.clone();
+        drop(state);
+        if let Some(label) = label {
+            label.set_text(&label_text);
+        }
+        grid.widget.queue_draw();
+        self.refresh_inspector();
+    }
+
+    fn has_search_results_for(&self, query: &str) -> bool {
+        let state = self.inner.borrow();
+        !state.search_results.is_empty()
+            && state
+                .search_results_query
+                .as_deref()
+                .is_some_and(|q| q == query.trim())
+    }
 }
 
 fn human_size(bytes: u64) -> String {
@@ -1001,6 +1176,73 @@ fn format_hex_bytes(bytes: &[u8]) -> String {
         s.push_str(&format!("{b:02X}"));
     }
     s
+}
+
+fn read_bytes_at(document: &Arc<std::sync::Mutex<EditableDocument>>, offset: u64, len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    let Ok(doc) = document.lock() else {
+        return Vec::new();
+    };
+    let n = doc.read_at(offset, &mut buf).unwrap_or(0);
+    buf.truncate(n);
+    buf
+}
+
+fn inspector_text(document: Option<&Arc<std::sync::Mutex<EditableDocument>>>, caret: u64, file_len: u64) -> String {
+    if file_len == 0 || document.is_none() {
+        return "No file open".to_string();
+    }
+    let document = document.expect("checked above");
+    let bytes = read_bytes_at(document, caret, 8);
+    let Some(b0) = bytes.first().copied() else {
+        return format!("Offset:  0x{caret:X} ({caret})\nByte:    (unavailable)");
+    };
+    let mut out = String::new();
+    out.push_str(&format!("Offset:  0x{caret:X} ({caret})\n"));
+    out.push_str(&format!("Byte:    0x{b0:02X}  {b0:>3}  {b0:08b}\n"));
+    out.push_str(&format!("Signed8: {}\n", b0 as i8));
+    let ascii = if (0x20..=0x7E).contains(&b0) { b0 as char } else { '.' };
+    out.push_str(&format!("ASCII:   '{ascii}'\n"));
+    if bytes.len() >= 2 {
+        let le = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let be = u16::from_be_bytes([bytes[0], bytes[1]]);
+        out.push_str(&format!("u16 LE:  {le} (0x{le:04X})\n"));
+        out.push_str(&format!("u16 BE:  {be} (0x{be:04X})\n"));
+        out.push_str(&format!("i16 LE:  {}\n", le as i16));
+        out.push_str(&format!("i16 BE:  {}\n", be as i16));
+    }
+    if bytes.len() >= 4 {
+        let arr: [u8; 4] = bytes[0..4].try_into().unwrap();
+        let le = u32::from_le_bytes(arr);
+        let be = u32::from_be_bytes(arr);
+        out.push_str(&format!("u32 LE:  {le} (0x{le:08X})\n"));
+        out.push_str(&format!("u32 BE:  {be} (0x{be:08X})\n"));
+        out.push_str(&format!("i32 LE:  {}\n", le as i32));
+        out.push_str(&format!("i32 BE:  {}\n", be as i32));
+    }
+    if bytes.len() >= 8 {
+        let arr: [u8; 8] = bytes[0..8].try_into().unwrap();
+        let le = u64::from_le_bytes(arr);
+        let be = u64::from_be_bytes(arr);
+        out.push_str(&format!("u64 LE:  {le} (0x{le:016X})\n"));
+        out.push_str(&format!("u64 BE:  {be} (0x{be:016X})\n"));
+        out.push_str(&format!("i64 LE:  {}\n", le as i64));
+        out.push_str(&format!("i64 BE:  {}", be as i64));
+    }
+    out
+}
+
+fn bookmarks_text(bookmarks: &[u64], caret: u64) -> String {
+    if bookmarks.is_empty() {
+        return "No bookmarks.\nCtrl+B toggle, F2/Shift+F2 next/prev.".to_string();
+    }
+    let mut out = String::new();
+    for (i, &offset) in bookmarks.iter().enumerate() {
+        let marker = if offset == caret { '>' } else { ' ' };
+        out.push_str(&format!("{marker} {:>2}. 0x{:X} ({})\n", i + 1, offset, offset));
+    }
+    out.push_str("Ctrl+B toggle, F2/Shift+F2 next/prev.");
+    out
 }
 
 impl AppState {
@@ -1077,6 +1319,7 @@ impl AppState {
         }
         drop(state);
         grid.widget.queue_draw();
+        self.refresh_inspector();
         Ok(count)
     }
 }
@@ -1133,6 +1376,9 @@ pub fn build_main_window_with_path(
     let cancel_button = Button::with_label("Cancel");
     cancel_button.set_sensitive(false);
     let wrap_check = gtk::CheckButton::with_label("Wrap");
+    let search_result_label = Label::new(Some("0/0"));
+    search_result_label.set_tooltip_text(Some("Current search result / total (after Count)"));
+    search_result_label.add_css_class("dim-label");
     let history_combo = gtk::ComboBoxText::with_entry();
     history_combo.set_hexpand(true);
     let title_label = Label::new(Some("No file open"));
@@ -1153,6 +1399,7 @@ pub fn build_main_window_with_path(
     header.append(&previous_button);
     header.append(&find_button);
     header.append(&count_button);
+    header.append(&search_result_label);
     header.append(&wrap_check);
     header.append(&cancel_button);
 
@@ -1173,8 +1420,61 @@ pub fn build_main_window_with_path(
         .hexpand(true)
         .vexpand(true)
         .build();
+
+    let side_panel = GtkBox::new(Orientation::Vertical, 6);
+    side_panel.set_margin_start(8);
+    side_panel.set_margin_end(8);
+    side_panel.set_margin_top(8);
+    side_panel.set_margin_bottom(8);
+    side_panel.set_width_request(280);
+
+    let inspector_title = Label::new(Some("Byte inspector"));
+    inspector_title.set_halign(Align::Start);
+    inspector_title.add_css_class("heading");
+    let inspector_label = Label::new(Some("No file open"));
+    inspector_label.set_halign(Align::Start);
+    inspector_label.set_valign(Align::Start);
+    inspector_label.set_selectable(true);
+    inspector_label.set_xalign(0.0);
+    inspector_label.set_wrap(false);
+    let attrs = gtk::pango::AttrList::new();
+    attrs.insert(gtk::pango::AttrFontDesc::new(
+        &gtk::pango::FontDescription::from_string("Monospace 9"),
+    ));
+    inspector_label.set_attributes(Some(&attrs));
+
+    let bookmarks_title = Label::new(Some("Bookmarks"));
+    bookmarks_title.set_halign(Align::Start);
+    bookmarks_title.add_css_class("heading");
+    let bookmarks_label = Label::new(Some("No bookmarks.\nCtrl+B toggle, F2/Shift+F2 next/prev."));
+    bookmarks_label.set_halign(Align::Start);
+    bookmarks_label.set_valign(Align::Start);
+    bookmarks_label.set_selectable(true);
+    bookmarks_label.set_xalign(0.0);
+    let battrs = gtk::pango::AttrList::new();
+    battrs.insert(gtk::pango::AttrFontDesc::new(
+        &gtk::pango::FontDescription::from_string("Monospace 9"),
+    ));
+    bookmarks_label.set_attributes(Some(&battrs));
+
+    side_panel.append(&inspector_title);
+    side_panel.append(&inspector_label);
+    side_panel.append(&Separator::new(Orientation::Horizontal));
+    side_panel.append(&bookmarks_title);
+    side_panel.append(&bookmarks_label);
+
+    let side_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .child(&side_panel)
+        .vexpand(true)
+        .min_content_width(300)
+        .build();
+
     content.append(&scroll);
     content.append(&scrollbar);
+    content.append(&Separator::new(Orientation::Vertical));
+    content.append(&side_scroll);
 
     let status = Label::new(Some("Ready — open a file to begin"));
     status.set_halign(Align::Start);
@@ -1204,6 +1504,9 @@ pub fn build_main_window_with_path(
         state.search_mode_combo = Some(search_mode_combo.clone());
         state.history_combo = Some(history_combo.clone());
         state.edit_mode_check = Some(edit_mode_check.clone());
+        state.search_result_label = Some(search_result_label.clone());
+        state.inspector_label = Some(inspector_label.clone());
+        state.bookmarks_label = Some(bookmarks_label.clone());
     }
 
     let state_for_edit_mode = app_state.clone();
@@ -1419,8 +1722,19 @@ pub fn build_main_window_with_path(
         let mode = search_mode_from_combo(&state.inner.borrow().search_mode_combo);
         match parse_search_pattern_for_mode(&query, mode) {
             Ok(pattern) if !pattern.is_empty() => {
-                state.search(pattern, &grid, direction, wrap, false);
-                state.remember_search(&query);
+                if state.has_search_results_for(&query) {
+                    state.goto_search_result(direction, &grid);
+                } else {
+                    {
+                        let mut st = state.inner.borrow_mut();
+                        st.search_results.clear();
+                        st.search_results_query = None;
+                        st.search_result_index = 0;
+                    }
+                    state.refresh_result_label();
+                    state.search(pattern, &grid, direction, wrap, false);
+                    state.remember_search(&query);
+                }
             }
             Ok(_) => {
                 let inner = state.inner.borrow();
@@ -1470,20 +1784,32 @@ pub fn build_main_window_with_path(
 
     let grid_for_activate = grid.clone();
     let state_for_activate = app_state.clone();
+    let wrap_for_activate = wrap_check.clone();
     search_entry.connect_activate(move |entry| {
         let query = entry.text().to_string();
-        let wrap = wrap_check.is_active();
+        let wrap = wrap_for_activate.is_active();
         let mode = search_mode_from_combo(&state_for_activate.inner.borrow().search_mode_combo);
         match parse_search_pattern_for_mode(&query, mode) {
             Ok(pattern) if !pattern.is_empty() => {
-                state_for_activate.search(
-                    pattern,
-                    &grid_for_activate,
-                    SearchDirection::Forward,
-                    wrap,
-                    false,
-                );
-                state_for_activate.remember_search(&query);
+                if state_for_activate.has_search_results_for(&query) {
+                    state_for_activate.goto_search_result(SearchDirection::Forward, &grid_for_activate);
+                } else {
+                    {
+                        let mut st = state_for_activate.inner.borrow_mut();
+                        st.search_results.clear();
+                        st.search_results_query = None;
+                        st.search_result_index = 0;
+                    }
+                    state_for_activate.refresh_result_label();
+                    state_for_activate.search(
+                        pattern,
+                        &grid_for_activate,
+                        SearchDirection::Forward,
+                        wrap,
+                        false,
+                    );
+                    state_for_activate.remember_search(&query);
+                }
             }
             Ok(_) => {
                 let state = state_for_activate.inner.borrow();
@@ -1511,10 +1837,16 @@ pub fn build_main_window_with_path(
     edit_menu.append(Some("Copy"), Some("hex.copy"));
     edit_menu.append(Some("Paste"), Some("hex.paste"));
     edit_menu.append(Some("Find"), Some("win.find"));
+    edit_menu.append(Some("Find Next"), Some("win.find-next"));
+    edit_menu.append(Some("Find Previous"), Some("win.find-prev"));
     menu_model.append_submenu(Some("Edit"), &edit_menu);
 
     let view_menu = gio::Menu::new();
     view_menu.append(Some("Go to Offset"), Some("win.goto"));
+    view_menu.append(Some("Toggle Bookmark"), Some("win.bookmark-toggle"));
+    view_menu.append(Some("Next Bookmark"), Some("win.bookmark-next"));
+    view_menu.append(Some("Previous Bookmark"), Some("win.bookmark-prev"));
+    view_menu.append(Some("Clear Bookmarks"), Some("win.bookmark-clear"));
     menu_model.append_submenu(Some("View"), &view_menu);
 
     let tools_menu = gio::Menu::new();
@@ -1634,6 +1966,88 @@ pub fn build_main_window_with_path(
     });
     window.add_action(&act_count);
 
+    let act_find_next = gio::SimpleAction::new("find-next", None);
+    let s = app_state.clone();
+    let g = grid.clone();
+    let e = search_entry.clone();
+    act_find_next.connect_activate(move |_, _| {
+        let query = e.text().to_string();
+        let mode = search_mode_from_combo(&s.inner.borrow().search_mode_combo);
+        let wrap = s.inner.borrow().wrap_check.as_ref().is_some_and(|c| c.is_active());
+        match parse_search_pattern_for_mode(&query, mode) {
+            Ok(pattern) if !pattern.is_empty() => {
+                if s.has_search_results_for(&query) {
+                    s.goto_search_result(SearchDirection::Forward, &g);
+                } else {
+                    {
+                        let mut st = s.inner.borrow_mut();
+                        st.search_results.clear();
+                        st.search_results_query = None;
+                        st.search_result_index = 0;
+                    }
+                    s.refresh_result_label();
+                    s.search(pattern, &g, SearchDirection::Forward, wrap, false);
+                    s.remember_search(&query);
+                }
+            }
+            Ok(_) => { let st = s.inner.borrow(); set_status(&st, "Enter a search value"); }
+            Err(err) => { let st = s.inner.borrow(); set_status(&st, &err); }
+        }
+    });
+    window.add_action(&act_find_next);
+
+    let act_find_prev = gio::SimpleAction::new("find-prev", None);
+    let s = app_state.clone();
+    let g = grid.clone();
+    let e = search_entry.clone();
+    act_find_prev.connect_activate(move |_, _| {
+        let query = e.text().to_string();
+        let mode = search_mode_from_combo(&s.inner.borrow().search_mode_combo);
+        let wrap = s.inner.borrow().wrap_check.as_ref().is_some_and(|c| c.is_active());
+        match parse_search_pattern_for_mode(&query, mode) {
+            Ok(pattern) if !pattern.is_empty() => {
+                if s.has_search_results_for(&query) {
+                    s.goto_search_result(SearchDirection::Backward, &g);
+                } else {
+                    {
+                        let mut st = s.inner.borrow_mut();
+                        st.search_results.clear();
+                        st.search_results_query = None;
+                        st.search_result_index = 0;
+                    }
+                    s.refresh_result_label();
+                    s.search(pattern, &g, SearchDirection::Backward, wrap, false);
+                    s.remember_search(&query);
+                }
+            }
+            Ok(_) => { let st = s.inner.borrow(); set_status(&st, "Enter a search value"); }
+            Err(err) => { let st = s.inner.borrow(); set_status(&st, &err); }
+        }
+    });
+    window.add_action(&act_find_prev);
+
+    let act_bookmark_toggle = gio::SimpleAction::new("bookmark-toggle", None);
+    let s = app_state.clone();
+    act_bookmark_toggle.connect_activate(move |_, _| s.toggle_bookmark());
+    window.add_action(&act_bookmark_toggle);
+
+    let act_bookmark_next = gio::SimpleAction::new("bookmark-next", None);
+    let s = app_state.clone();
+    let g = grid.clone();
+    act_bookmark_next.connect_activate(move |_, _| s.goto_bookmark(SearchDirection::Forward, &g));
+    window.add_action(&act_bookmark_next);
+
+    let act_bookmark_prev = gio::SimpleAction::new("bookmark-prev", None);
+    let s = app_state.clone();
+    let g = grid.clone();
+    act_bookmark_prev.connect_activate(move |_, _| s.goto_bookmark(SearchDirection::Backward, &g));
+    window.add_action(&act_bookmark_prev);
+
+    let act_bookmark_clear = gio::SimpleAction::new("bookmark-clear", None);
+    let s = app_state.clone();
+    act_bookmark_clear.connect_activate(move |_, _| s.clear_bookmarks());
+    window.add_action(&act_bookmark_clear);
+
     let act_about = gio::SimpleAction::new("about", None);
     let w = window.clone();
     act_about.connect_activate(move |_, _| {
@@ -1697,12 +2111,29 @@ pub fn build_main_window_with_path(
 
     root.prepend(&menu_bar);
 
+    if let Some(app) = window.application() {
+        app.set_accels_for_action("win.open", &["<Primary>o"]);
+        app.set_accels_for_action("win.save", &["<Primary>s"]);
+        app.set_accels_for_action("win.quit", &["<Primary>q"]);
+        app.set_accels_for_action("win.undo", &["<Primary>z"]);
+        app.set_accels_for_action("win.redo", &["<Primary>y", "<Primary><Shift>z"]);
+        app.set_accels_for_action("win.find", &["<Primary>f"]);
+        app.set_accels_for_action("win.goto", &["<Primary>g"]);
+        app.set_accels_for_action("win.find-next", &["F3"]);
+        app.set_accels_for_action("win.find-prev", &["<Shift>F3"]);
+        app.set_accels_for_action("win.bookmark-toggle", &["<Primary>b"]);
+        app.set_accels_for_action("win.bookmark-next", &["F2"]);
+        app.set_accels_for_action("win.bookmark-prev", &["<Shift>F2"]);
+        app.set_accels_for_action("win.settings", &["<Primary>comma"]);
+    }
+
     if let Some(path) = initial_file {
         if let Err(error) = app_state.open_path(path, &grid) {
             let state = app_state.inner.borrow();
             set_status(&state, &format!("Open failed: {error}"));
         }
     }
+    app_state.refresh_inspector();
 
     grid.widget.grab_focus();
     root.upcast()
@@ -2392,6 +2823,7 @@ fn handle_click(app: &AppState, widget: &HexGridWidget, x: f32, y: f32, shift: b
     drop(state);
     widget.grab_focus();
     widget.queue_draw();
+    app.refresh_inspector();
 }
 
 /// Vertical band of the row whose glyph layout is drawn with its top at
@@ -2582,6 +3014,7 @@ fn handle_key(
                     let state = app.inner.borrow();
                     set_status(&state, &format!("Undo/redo failed: {error}"));
                 }
+                app.refresh_inspector();
                 return true;
             }
             Key::y | Key::Y => {
@@ -2590,6 +3023,7 @@ fn handle_key(
                     let state = app.inner.borrow();
                     set_status(&state, &format!("Redo failed: {error}"));
                 }
+                app.refresh_inspector();
                 return true;
             }
             Key::c | Key::C => {
@@ -2636,10 +3070,72 @@ fn handle_key(
                 // Select all.
                 state.selection_anchor = Some(0);
                 state.caret = file_len - 1;
-                let (a,b) = (0u64, file_len - 1);
-                set_status(&state, &format!("Selected 0x{a:X}..0x{b:X} ({} bytes)", b-a+1));
+                let (a, b) = (0u64, file_len - 1);
+                set_status(&state, &format!("Selected 0x{a:X}..0x{b:X} ({} bytes)", b - a + 1));
                 drop(state);
                 widget.queue_draw();
+                app.refresh_inspector();
+                return true;
+            }
+            Key::b | Key::B => {
+                drop(state);
+                app.toggle_bookmark();
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    // Bookmark / search-result navigation shortcuts (grid-focused).
+    if !mods.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+        match key {
+            Key::F2 => {
+                drop(state);
+                let dir = if shift {
+                    SearchDirection::Backward
+                } else {
+                    SearchDirection::Forward
+                };
+                app.goto_bookmark(dir, &HexGrid { widget: widget.clone() });
+                return true;
+            }
+            Key::F3 => {
+                drop(state);
+                let query = app
+                    .inner
+                    .borrow()
+                    .search_entry
+                    .as_ref()
+                    .map(|e| e.text().to_string())
+                    .unwrap_or_default();
+                let grid = HexGrid { widget: widget.clone() };
+                if app.has_search_results_for(&query) {
+                    let dir = if shift {
+                        SearchDirection::Backward
+                    } else {
+                        SearchDirection::Forward
+                    };
+                    app.goto_search_result(dir, &grid);
+                } else {
+                    let mode = search_mode_from_combo(&app.inner.borrow().search_mode_combo);
+                    let wrap = app
+                        .inner
+                        .borrow()
+                        .wrap_check
+                        .as_ref()
+                        .is_some_and(|c| c.is_active());
+                    if let Ok(pattern) = parse_search_pattern_for_mode(&query, mode) {
+                        if !pattern.is_empty() {
+                            let dir = if shift {
+                                SearchDirection::Backward
+                            } else {
+                                SearchDirection::Forward
+                            };
+                            app.search(pattern, &grid, dir, wrap, false);
+                            app.remember_search(&query);
+                        }
+                    }
+                }
                 return true;
             }
             _ => {}
@@ -2690,6 +3186,7 @@ fn handle_key(
                 if let Some(adj) = &state.adjustment { adj.set_value(state.top_row as f64); }
                 drop(state);
                 widget.queue_draw();
+                app.refresh_inspector();
                 return true;
             }
         }
@@ -2753,6 +3250,7 @@ fn handle_key(
                 if let Some(adj) = &state.adjustment { adj.set_value(state.top_row as f64); }
                 drop(state);
                 widget.queue_draw();
+                app.refresh_inspector();
                 return true;
             }
         }
@@ -2863,7 +3361,58 @@ fn handle_key(
     set_status(&state, &status);
     drop(state);
     widget.queue_draw();
+    app.refresh_inspector();
     true
+}
+
+#[cfg(test)]
+mod m4_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn inspector_text_shows_values() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("hexforge-inspector-{nanos}.bin"));
+        std::fs::write(&path, [0x41u8, 0x42, 0x43, 0x44, 0x00, 0xFF, 0x7F, 0x80]).unwrap();
+        let doc = EditableDocument::open(&path).unwrap();
+        let doc = Arc::new(Mutex::new(doc));
+        let text = inspector_text(Some(&doc), 0, 8);
+        assert!(text.contains("Offset:  0x0 (0)"));
+        assert!(text.contains("Byte:    0x41   65  01000001"));
+        assert!(text.contains("ASCII:   'A'"));
+        assert!(text.contains("u16 LE:  16961 (0x4241)"));
+        assert!(text.contains("u16 BE:  16706 (0x4142)"));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn bookmarks_text_marks_current_and_empty() {
+        let empty = bookmarks_text(&[], 0);
+        assert!(empty.contains("No bookmarks"));
+        let text = bookmarks_text(&[0x10, 0x20, 0x30], 0x20);
+        assert!(text.contains(">  2. 0x20 (32)"));
+        assert!(text.contains("   1. 0x10 (16)"));
+        assert!(text.contains("Ctrl+B toggle"));
+    }
+
+    #[test]
+    fn search_result_navigation_state() {
+        let state = AppState::new();
+        {
+            let mut st = state.inner.borrow_mut();
+            st.search_results = vec![0x10, 0x20, 0x30];
+            st.search_results_query = Some("aa bb".to_string());
+            st.search_result_index = 0;
+        }
+        assert!(state.has_search_results_for("aa bb"));
+        assert!(state.has_search_results_for("  aa bb  "));
+        assert!(!state.has_search_results_for("aa bc"));
+        assert!(!AppState::new().has_search_results_for("aa bb"));
+    }
 }
 
 #[cfg(test)]

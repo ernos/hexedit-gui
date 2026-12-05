@@ -205,7 +205,7 @@ This is the **release verification matrix**, not a claim that those distro tests
 
 **Gate status:** core injected failure/conflict tests and the edit/save self-test pass. M3 remains in progress pending actual Save/Discard/Cancel prompt automation, native keyboard/mouse matrix, saves on supported distro filesystems, and one real Wayland/X11 desktop test. The environment lacks `xdotool`, AT-SPI launcher and an actual compositor, so those checks are not claimed.
 
-### M4 — Search and analysis UX (in progress)
+### M4 — Search and analysis UX (complete, pending real-desktop validation)
 
 - Implemented a tested search parser: hex byte tokens (e.g. `48 65`), compact
   hex runs split into byte pairs (e.g. `58F5`), `??`/`**` wildcard bytes, and
@@ -213,10 +213,14 @@ This is the **release verification matrix**, not a claim that those distro tests
   rejected with messages.
 - Implemented Previous/Next with direction and optional wrap; Count (bounded to 4096 shown offsets) with per-chunk progress; Cancel (sets the shared atomic and drops stale results via a generation guard); and a search-history `ComboBoxText` capped at 20 entries.
 - Search runs on a worker; progress and results are delivered to the GTK main loop over a channel. Literal-byte Count uses the SIMD streaming `count_all_document`; wildcard/ASCII Count uses a bounded chunked matcher. The UI stays responsive during scans.
-- GTK target has 3 new unit tests (parser, wildcard matching, forward/backward/wrap offsets) plus 20 core tests; all pass, and strict Clippy passes. Xvfb fixture smoke test stays live; Mesa DRI3 warning persists.
-- **Remaining in M4:** byte inspector, bookmarks, shortcuts/preferences, and result-list navigation between the bounded match offsets. Native keyboard/mouse and real-desktop validation are still open, as for M2/M3.
+- Count stores bounded match offsets and the UI navigates them as a result list (`Next/Prev`/`F3`/`Shift+F3` step through the stored list when the query matches the counted query; the status/label show `match i/N`). Fresh searches clear stale result navigation state.
+- Byte inspector panel shows caret offset and decoded values (u8 signed/unsigned, binary, ASCII, u16/u32/u64/i16/i32/i64 little-endian and big-endian) from the live document, refreshed on navigation/edit/open/undo/redo/paste.
+- Bookmarks: toggle at caret (`Ctrl+B`), next/previous (`F2`/`Shift+F2`), clear, and a side-panel list showing the current bookmark. Bookmarks/search results are cleared when a new file is opened (offsets would be stale).
+- Shortcuts/preferences: the settings dialog shows the keybinding reference and persists backup-on-save / edit-mode-default preferences; window actions expose accelerators for the main commands.
+- GTK tests cover parser/wildcard/locate logic, inspector rendering from document bytes, bookmark rendering, and search-result navigation state. The existing Xvfb GTK regression covers key handling, scroll, and selection-band geometry.
+- **Remaining validation (environment-blocked / not claimed):** native keyboard/mouse and real Wayland/X11 desktop validation, 256 MiB responsive-scan benchmark on target hardware, and end-to-end GUI automation for search dialogs/count navigation beyond unit/programmatic coverage.
 
-**Gate:** UI responsive during 256 MiB scan is not yet benchmarked; exact offset/wrap semantics are documented in code and covered by unit tests but not yet exercised end-to-end through the running GUI.
+**Gate:** exact offset/wrap semantics are documented in code and covered by unit tests; result-list navigation is covered by state/unit tests. UI-responsive-during-256-MiB-scan is not benchmarked on target hardware in this environment.
 
 ### M5 — Plugin host and example (v2, after v1)
 
@@ -277,7 +281,7 @@ M0 is complete; none of these roadmap questions block the v1 implementation.
 
 ## 8. Next action
 
-M0 support contract is complete; M1 cold-storage benchmarking and M2 visual/real-desktop validation remain open. M3 now has injected write/fsync/timestamp/pre-rename/rename failures, a Save As deferral decision, and an Xvfb edit→undo→redo→save self-test. Remaining: automate actual native input/dialog response paths, run filesystem failure tests on supported distros, test close/open dirty prompt responses and keyboard/mouse matrix, and validate on a real Wayland/X11 session. Do not call M3 complete until those gates pass.
+M0 support contract is complete. M1 cold-storage benchmarking, M2 visual/real-desktop validation, M3 native dialog/input/filesystem validation, and M4 real-desktop/256 MiB responsive-search validation remain open. M4 code items (byte inspector, bookmarks, shortcuts/preferences, result-list navigation over bounded Count offsets) are implemented with unit/programmatic tests; the remaining M4/M3/M2 gates are environment/hardware dependent. Next: run the M3/M4 GUI checks on a real Wayland/X11 desktop (keyboard/mouse matrix, dirty-prompt dialogs, search Count/Next/Prev/result navigation, bookmarks, inspector updates), run M1 cold-cache and 256 MiB search-responsiveness measurements on target hardware, then scope M5 plugin host (v2).
 
 ---
 
