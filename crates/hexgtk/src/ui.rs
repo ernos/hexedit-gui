@@ -25,6 +25,78 @@ const TOP_PAD: f32 = 8.0;
 const MONO_FONT: &str = "Monospace 10";
 const SEARCH_RESULT_CAP: usize = 4096;
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct AppSettings {
+    backup_on_save: bool,
+    edit_mode_by_default: bool,
+}
+
+impl AppSettings {
+    fn config_path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+        base.map(|b| b.join("hexforge").join("settings.conf"))
+    }
+
+    fn load() -> Self {
+        let Some(path) = Self::config_path() else {
+            return Self::default();
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut settings = Self::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = matches!(value.trim(), "1" | "true" | "yes" | "on");
+            match key.trim() {
+                "backup_on_save" => settings.backup_on_save = value,
+                "edit_mode_by_default" => settings.edit_mode_by_default = value,
+                _ => {}
+            }
+        }
+        settings
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let Some(path) = Self::config_path() else {
+            return Err("Cannot determine config directory".into());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let text = format!(
+            "backup_on_save={}\nedit_mode_by_default={}\n",
+            self.backup_on_save, self.edit_mode_by_default
+        );
+        std::fs::write(path, text).map_err(|e| e.to_string())
+    }
+}
+
+const KEYBINDINGS: &[(&str, &str)] = &[
+    ("Ctrl+O", "Open file"),
+    ("Ctrl+S", "Save"),
+    ("Ctrl+Z", "Undo"),
+    ("Ctrl+Y / Ctrl+Shift+Z", "Redo"),
+    ("Ctrl+F", "Find"),
+    ("Ctrl+G", "Go to offset"),
+    ("Ctrl+C", "Copy selection as hex"),
+    ("Ctrl+V", "Paste hex bytes (overwrite)"),
+    ("Ctrl+A", "Select all"),
+    ("Arrows / PageUp / PageDown / Home / End", "Move caret"),
+    ("Shift + navigation/click", "Extend selection"),
+    ("Esc", "Clear selection/highlight"),
+    ("Hex digits (Edit Mode, hex pane)", "Overwrite nibble"),
+    ("Printable ASCII (Edit Mode, ASCII pane)", "Overwrite byte"),
+];
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum SearchPattern {
     Bytes(Vec<Option<u8>>),
@@ -81,6 +153,9 @@ struct DocumentState {
     search_entry: Option<Entry>,
     search_mode_combo: Option<gtk::ComboBoxText>,
     history_combo: Option<gtk::ComboBoxText>,
+    edit_mode_check: Option<gtk::CheckButton>,
+    edit_mode: bool,
+    settings: AppSettings,
     search_history: Vec<String>,
     search_results: Vec<u64>,
     search_result_index: usize,
@@ -90,6 +165,8 @@ struct DocumentState {
 
 impl AppState {
     pub fn new() -> Self {
+        let settings = AppSettings::load();
+        let edit_mode = settings.edit_mode_by_default;
         Self {
             inner: Rc::new(RefCell::new(DocumentState {
                 document: None,
@@ -112,6 +189,9 @@ impl AppState {
                 search_entry: None,
                 search_mode_combo: None,
                 history_combo: None,
+                edit_mode_check: None,
+                edit_mode,
+                settings,
                 search_history: Vec::new(),
                 search_results: Vec::new(),
                 search_result_index: 0,
@@ -130,14 +210,16 @@ impl AppState {
             .document
             .as_ref()
             .is_some_and(|doc| doc.lock().map(|d| d.is_dirty()).unwrap_or(false));
-        let can_undo = state
-            .document
-            .as_ref()
-            .is_some_and(|doc| doc.lock().map(|d| d.undo_depth() > 0).unwrap_or(false));
-        let can_redo = state
-            .document
-            .as_ref()
-            .is_some_and(|doc| doc.lock().map(|d| d.redo_depth() > 0).unwrap_or(false));
+        let can_undo = state.edit_mode
+            && state
+                .document
+                .as_ref()
+                .is_some_and(|doc| doc.lock().map(|d| d.undo_depth() > 0).unwrap_or(false));
+        let can_redo = state.edit_mode
+            && state
+                .document
+                .as_ref()
+                .is_some_and(|doc| doc.lock().map(|d| d.redo_depth() > 0).unwrap_or(false));
         if let Some(button) = &state.save_button {
             button.set_sensitive(dirty);
         }
@@ -153,7 +235,12 @@ impl AppState {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "No file open".into());
-            let title = if dirty { format!("● {name}") } else { name };
+            let mode = if state.edit_mode { "Edit" } else { "View" };
+            let title = if dirty {
+                format!("● [{mode}] {name}")
+            } else {
+                format!("[{mode}] {name}")
+            };
             label.set_text(&title);
         }
     }
@@ -187,6 +274,10 @@ impl AppState {
 
     fn undo(&self, grid: &HexGrid) -> Result<(), String> {
         let state = self.inner.borrow_mut();
+        if !state.edit_mode {
+            set_status(&state, "View mode: enable Edit Mode to undo");
+            return Ok(());
+        }
         let document = state
             .document
             .clone()
@@ -206,6 +297,10 @@ impl AppState {
 
     fn redo(&self, grid: &HexGrid) -> Result<(), String> {
         let state = self.inner.borrow_mut();
+        if !state.edit_mode {
+            set_status(&state, "View mode: enable Edit Mode to redo");
+            return Ok(());
+        }
         let document = state
             .document
             .clone()
@@ -229,6 +324,17 @@ impl AppState {
             .document
             .clone()
             .ok_or_else(|| "No document open".to_string())?;
+        let backup_on_save = state.settings.backup_on_save;
+        let path = state.path.clone();
+        if backup_on_save {
+            let Some(path) = path.as_ref() else {
+                return Err("No file path for backup".into());
+            };
+            let backup_path = PathBuf::from(format!("{}.bak", path.display()));
+            std::fs::copy(path, &backup_path).map_err(|e| {
+                format!("Backup to {} failed: {e}", backup_path.display())
+            })?;
+        }
         let outcome = {
             let mut document = document
                 .lock()
@@ -236,11 +342,12 @@ impl AppState {
             document.save().map_err(|e| e.to_string())?
         };
         Self::update_edit_actions(&state);
+        let backup_note = if backup_on_save { " (backup .bak created)" } else { "" };
         set_status(
             &state,
             &format!(
-                "Saved {} bytes ({} changed)",
-                outcome.bytes_written, outcome.dirty_bytes
+                "Saved {} bytes ({} changed){}",
+                outcome.bytes_written, outcome.dirty_bytes, backup_note
             ),
         );
         drop(state);
@@ -899,6 +1006,9 @@ impl AppState {
             return Err("Clipboard does not contain hex bytes".into());
         }
         let mut state = self.inner.borrow_mut();
+        if !state.edit_mode {
+            return Err("View mode: enable Edit Mode to paste".into());
+        }
         let document = state.document.clone().ok_or("Open a file first")?;
         let file_len = state.file_len;
         if file_len == 0 {
@@ -965,6 +1075,9 @@ pub fn build_main_window_with_path(
     undo_button.set_sensitive(false);
     let redo_button = Button::with_label("Redo");
     redo_button.set_sensitive(false);
+    let edit_mode_check = gtk::CheckButton::with_label("Edit Mode");
+    edit_mode_check.set_active(app_state.inner.borrow().edit_mode);
+    edit_mode_check.set_tooltip_text(Some("Allow overwriting bytes in the current file"));
     let goto_entry = Entry::builder()
         .placeholder_text("Go to offset (hex, e.g. 1A2F)")
         .width_chars(24)
@@ -1004,6 +1117,7 @@ pub fn build_main_window_with_path(
     header.append(&save_button);
     header.append(&undo_button);
     header.append(&redo_button);
+    header.append(&edit_mode_check);
     header.append(&title_label);
     header.append(&goto_entry);
     header.append(&history_combo);
@@ -1062,7 +1176,26 @@ pub fn build_main_window_with_path(
         state.search_entry = Some(search_entry.clone());
         state.search_mode_combo = Some(search_mode_combo.clone());
         state.history_combo = Some(history_combo.clone());
+        state.edit_mode_check = Some(edit_mode_check.clone());
     }
+
+    let state_for_edit_mode = app_state.clone();
+    let grid_for_edit_mode = grid.clone();
+    edit_mode_check.connect_toggled(move |check| {
+        let mut st = state_for_edit_mode.inner.borrow_mut();
+        st.edit_mode = check.is_active();
+        AppState::update_edit_actions(&st);
+        set_status(
+            &st,
+            if st.edit_mode {
+                "Edit mode enabled"
+            } else {
+                "View mode (locked)"
+            },
+        );
+        drop(st);
+        grid_for_edit_mode.widget.queue_draw();
+    });
 
     connect_scroll_adjustment(&app_state, &adjustment, &grid);
 
@@ -1322,6 +1455,7 @@ pub fn build_main_window_with_path(
 
     let tools_menu = gio::Menu::new();
     tools_menu.append(Some("Count Matches"), Some("win.count"));
+    tools_menu.append(Some("Settings…"), Some("win.settings"));
     menu_model.append_submenu(Some("Tools"), &tools_menu);
 
     let help_menu = gio::Menu::new();
@@ -1452,6 +1586,14 @@ pub fn build_main_window_with_path(
     });
     window.add_action(&act_about);
 
+    let act_settings = gio::SimpleAction::new("settings", None);
+    let w = window.clone();
+    let s = app_state.clone();
+    act_settings.connect_activate(move |_, _| {
+        show_settings_dialog(&w, s.clone());
+    });
+    window.add_action(&act_settings);
+
     // Copy/Paste actions on the grid widget so right-click menu and shortcuts resolve.
     let act_copy = gio::SimpleAction::new("copy", None);
     let s = app_state.clone();
@@ -1500,6 +1642,105 @@ pub fn build_main_window_with_path(
 
     grid.widget.grab_focus();
     root.upcast()
+}
+
+fn show_settings_dialog(window: &ApplicationWindow, app_state: AppState) {
+    let dialog = gtk::Dialog::builder()
+        .transient_for(window)
+        .modal(true)
+        .title("Settings")
+        .build();
+    dialog.add_button("Close", ResponseType::Close);
+    dialog.set_default_width(520);
+
+    let content = dialog.content_area();
+    content.set_spacing(10);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+    content.set_margin_start(12);
+    content.set_margin_end(12);
+
+    let settings = app_state.inner.borrow().settings.clone();
+
+    let general = Label::new(Some("General"));
+    general.set_halign(Align::Start);
+    general.add_css_class("heading");
+    content.append(&general);
+
+    let backup_check = gtk::CheckButton::with_label("Automatically copy a backup to .bak before saving");
+    backup_check.set_active(settings.backup_on_save);
+    let edit_default_check = gtk::CheckButton::with_label("Open with Edit Mode activated by default");
+    edit_default_check.set_active(settings.edit_mode_by_default);
+    content.append(&backup_check);
+    content.append(&edit_default_check);
+
+    content.append(&Separator::new(Orientation::Horizontal));
+    let plugins_label = Label::new(Some("Plugins"));
+    plugins_label.set_halign(Align::Start);
+    plugins_label.add_css_class("heading");
+    content.append(&plugins_label);
+    let plugins_list = gtk::ListBox::new();
+    plugins_list.set_selection_mode(gtk::SelectionMode::None);
+    let plugins_empty = Label::new(Some("No plugins installed. (Plugin support is planned.)"));
+    plugins_empty.set_halign(Align::Start);
+    plugins_empty.set_margin_top(6);
+    plugins_empty.set_margin_bottom(6);
+    plugins_empty.set_margin_start(6);
+    plugins_empty.set_margin_end(6);
+    plugins_list.append(&plugins_empty);
+    content.append(&plugins_list);
+
+    content.append(&Separator::new(Orientation::Horizontal));
+    let keys_label = Label::new(Some("Keybindings"));
+    keys_label.set_halign(Align::Start);
+    keys_label.add_css_class("heading");
+    content.append(&keys_label);
+
+    let keys_list = gtk::ListBox::new();
+    keys_list.set_selection_mode(gtk::SelectionMode::None);
+    for (key, action) in KEYBINDINGS {
+        let row = GtkBox::new(Orientation::Horizontal, 12);
+        row.set_margin_top(4);
+        row.set_margin_bottom(4);
+        row.set_margin_start(6);
+        row.set_margin_end(6);
+        let key_label = Label::new(Some(key));
+        key_label.set_halign(Align::Start);
+        key_label.set_width_chars(28);
+        key_label.set_xalign(0.0);
+        key_label.add_css_class("monospace");
+        let action_label = Label::new(Some(action));
+        action_label.set_halign(Align::Start);
+        action_label.set_hexpand(true);
+        action_label.set_xalign(0.0);
+        row.append(&key_label);
+        row.append(&action_label);
+        keys_list.append(&row);
+    }
+    let keys_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .min_content_height(180)
+        .child(&keys_list)
+        .build();
+    content.append(&keys_scroll);
+
+    let s_backup = app_state.clone();
+    backup_check.connect_toggled(move |check| {
+        let mut st = s_backup.inner.borrow_mut();
+        st.settings.backup_on_save = check.is_active();
+        let _ = st.settings.save();
+    });
+
+    let s_default = app_state.clone();
+    edit_default_check.connect_toggled(move |check| {
+        let mut st = s_default.inner.borrow_mut();
+        st.settings.edit_mode_by_default = check.is_active();
+        let _ = st.settings.save();
+    });
+
+    dialog.connect_response(|d, _| d.close());
+    dialog.present();
 }
 
 fn show_open_chooser(window: &ApplicationWindow, state: AppState, grid: HexGrid) {
@@ -2345,6 +2586,10 @@ fn handle_key(
     if state.caret_pane == CaretPane::Ascii && !mods.contains(gtk::gdk::ModifierType::CONTROL_MASK) && !mods.contains(gtk::gdk::ModifierType::ALT_MASK) {
         if let Some(ch) = key.to_unicode() {
             if (' '..='~').contains(&ch) {
+                if !state.edit_mode {
+                    set_status(&state, "View mode: enable Edit Mode to edit bytes");
+                    return true;
+                }
                 let document = state.document.clone().expect("file open implies document");
                 let mut document = match document.lock() {
                     Ok(document) => document,
@@ -2390,6 +2635,10 @@ fn handle_key(
     if state.caret_pane == CaretPane::Hex {
         if let Some(value) = key.to_unicode().and_then(|c| c.to_digit(16)) {
             if !mods.contains(gtk::gdk::ModifierType::CONTROL_MASK) && !mods.contains(gtk::gdk::ModifierType::ALT_MASK) {
+                if !state.edit_mode {
+                    set_status(&state, "View mode: enable Edit Mode to edit bytes");
+                    return true;
+                }
                 let document = state.document.clone().expect("file open implies document");
                 let mut document = match document.lock() {
                     Ok(document) => document,
@@ -2582,7 +2831,24 @@ mod ui_regressions {
         state.inner.borrow_mut().adjustment = Some(adjustment.clone());
         state.open_path(path.clone(), &grid).unwrap();
 
+        // 0. View mode blocks edits (feature: edit/view mode lock).
+        state.inner.borrow_mut().edit_mode = false;
+        let handled_locked = handle_key(&state, &grid.widget, gdk::Key::b, gdk::ModifierType::empty());
+        assert!(handled_locked, "locked key should be consumed with status");
+        let byte_locked = state
+            .inner
+            .borrow()
+            .document
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .read_byte(0)
+            .unwrap();
+        assert_eq!(byte_locked, 0x61, "view mode must not modify bytes");
+
         // 1. Pressing a hex digit must not deadlock on the document mutex.
+        state.inner.borrow_mut().edit_mode = true;
         let handled = handle_key(&state, &grid.widget, gdk::Key::a, gdk::ModifierType::empty());
         assert!(handled, "hex digit key should be handled");
         let byte = state

@@ -138,11 +138,7 @@ These are requested features, not implemented. Add tests and update this list
 when one lands.
 
 1. Plugin Support
-2. Checkbox for View/Edit mode (locked or unlocks edits on file)
-3. Add a menu item Tools -> Settings where we can decide stuff like:
- * If we save a file, copy it's original contents to backup file filename.bak first.
- * Edit mode locked by default
- * List of plugins
+2. Scroll Up/Down should do Page UP/Page Down
 
 ## Deferred / out of scope (do not add silently)
 
