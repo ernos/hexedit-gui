@@ -1,5 +1,7 @@
 mod ui;
 
+use std::path::PathBuf;
+
 use gtk::prelude::*;
 use gtk::{Application, ApplicationWindow};
 
@@ -23,14 +25,39 @@ fn main() -> glib::ExitCode {
             }
         };
     }
+
+    let initial_file = initial_file_from_args(&args);
     let app = Application::builder().application_id(APP_ID).build();
-    app.connect_activate(build_ui);
-    app.run()
+    app.connect_activate(move |app| build_ui(app, initial_file.clone()));
+    // Pass only argv[0] to GTK so a positional file argument is not rejected as
+    // an unknown GTK option; we handle file opening ourselves.
+    let argv0 = std::env::args()
+        .next()
+        .unwrap_or_else(|| "hexforge".to_owned());
+    app.run_with_args(&[argv0.as_str()])
 }
 
-fn build_ui(app: &Application) {
+fn initial_file_from_args(args: &[std::ffi::OsString]) -> Option<PathBuf> {
+    initial_file_from_sources(
+        args.get(1).map(PathBuf::from),
+        std::env::var_os("HEXFORGE_TEST_FILE").map(Into::into),
+    )
+}
+
+fn initial_file_from_sources(
+    argv1: Option<PathBuf>,
+    env_file: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(path) = argv1 {
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    env_file.filter(|path| path.is_file())
+}
+
+fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     let state = ui::AppState::new();
-    let initial_file = std::env::var_os("HEXFORGE_TEST_FILE").map(Into::into);
     let window = ApplicationWindow::builder()
         .application(app)
         .title("HexForge")
@@ -43,4 +70,59 @@ fn build_ui(app: &Application) {
         initial_file,
     )));
     window.present();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::initial_file_from_sources;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_path(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("hexforge-{name}-{nanos}"))
+    }
+
+    #[test]
+    fn argv1_file_is_selected() {
+        let path = temp_path("argv1-file");
+        std::fs::write(&path, b"abc").unwrap();
+        let selected = initial_file_from_sources(Some(path.clone()), None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(selected, Some(path));
+    }
+
+    #[test]
+    fn argv1_non_file_falls_back_to_env_file() {
+        let env_path = temp_path("argv1-env-fallback");
+        std::fs::write(&env_path, b"env").unwrap();
+        let missing = temp_path("argv1-missing");
+        let _ = std::fs::remove_file(&missing);
+        let selected = initial_file_from_sources(Some(missing), Some(env_path.clone()));
+        std::fs::remove_file(&env_path).unwrap();
+        assert_eq!(selected, Some(env_path));
+    }
+
+    #[test]
+    fn argv1_file_takes_precedence_over_env() {
+        let argv_path = temp_path("argv1-precedence-argv");
+        let env_path = temp_path("argv1-precedence-env");
+        std::fs::write(&argv_path, b"argv").unwrap();
+        std::fs::write(&env_path, b"env").unwrap();
+        let selected = initial_file_from_sources(Some(argv_path.clone()), Some(env_path.clone()));
+        std::fs::remove_file(&argv_path).unwrap();
+        std::fs::remove_file(&env_path).unwrap();
+        assert_eq!(selected, Some(argv_path));
+    }
+
+    #[test]
+    fn no_file_selected_when_neither_source_is_file() {
+        let missing = temp_path("argv1-none");
+        let _ = std::fs::remove_file(&missing);
+        let selected = initial_file_from_sources(Some(missing.clone()), Some(missing));
+        assert_eq!(selected, None);
+    }
 }

@@ -25,7 +25,7 @@ RHEL 9+, and current Fedora, x86_64 only.
   - `src/format.rs` — row formatter (hex + ASCII + byte classification).
   - `src/bin/bench.rs` — headless microbenchmarks.
 - `crates/hexgtk/` — the GTK4 application.
-  - `src/main.rs` — entry point, `HEXFORGE_TEST_FILE`, `--self-test-m3 FILE`.
+  - `src/main.rs` — entry point, positional file arg (if it is a file), `HEXFORGE_TEST_FILE` fallback, `--self-test-m3 FILE`.
   - `src/ui.rs` — `AppState`, window/actions/dialogs, search UI and worker,
     `HexGrid` custom widget (`WidgetImpl::snapshot`), key handling.
 - `qa/` — screenshots and other evidence. Untracked by convention; do not commit
@@ -43,6 +43,7 @@ xvfb-run -a cargo test -p hexgtk       # runs display-dependent GTK tests
 cargo clippy --workspace --all-targets -- -D warnings
 
 cargo run -p hexgtk --bin hexforge
+cargo run -p hexgtk --bin hexforge -- /path/to/file   # opens argv1 directly if it is a file
 HEXFORGE_TEST_FILE=/path/to/file cargo run -p hexgtk --bin hexforge
 cargo run -p hexgtk --bin hexforge -- --self-test-m3 /tmp/fixture.bin
 
@@ -136,7 +137,12 @@ to reproduce.
 These are requested features, not implemented. Add tests and update this list
 when one lands.
 
-(None currently listed; add the next requested feature here before implementing it.)
+1. Plugin Support
+2. Checkbox for View/Edit mode (locked or unlocks edits on file)
+3. Add a menu item Tools -> Settings where we can decide stuff like:
+ * If we save a file, copy it's original contents to backup file filename.bak first.
+ * Edit mode locked by default
+ * List of plugins
 
 ## Deferred / out of scope (do not add silently)
 
