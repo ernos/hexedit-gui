@@ -109,26 +109,62 @@ mod search_tests {
     use crate::search::SearchEngine;
     use std::sync::atomic::AtomicBool;
 
+    fn naive_find_first(hay: &[u8], needle: &[u8], from: usize) -> Option<u64> {
+        if needle.is_empty() || from > hay.len() {
+            return None;
+        }
+        hay[from..]
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .map(|offset| (from + offset) as u64)
+    }
+
+    fn naive_overlapping(hay: &[u8], needle: &[u8], from: usize) -> Vec<u64> {
+        if needle.is_empty() || from > hay.len() {
+            return Vec::new();
+        }
+        if needle.len() > hay.len() - from {
+            return Vec::new();
+        }
+        hay[from..]
+            .windows(needle.len())
+            .enumerate()
+            .filter_map(|(i, window)| (window == needle).then_some((from + i) as u64))
+            .collect()
+    }
+
+    fn naive_greedy_count(hay: &[u8], needle: &[u8]) -> u64 {
+        if needle.is_empty() {
+            return 0;
+        }
+        let mut count = 0;
+        let mut cursor = 0;
+        while cursor + needle.len() <= hay.len() {
+            if let Some(found) = hay[cursor..]
+                .windows(needle.len())
+                .position(|window| window == needle)
+            {
+                cursor += found + needle.len();
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        count
+    }
+
     #[test]
     fn chunk_boundary_counting() {
-        let engine = SearchEngine {
-            threads: 2,
-            chunk: 4,
-            prescan: 0,
-        };
+        let engine = SearchEngine::with_config(2, 4, 0);
         let cancel = AtomicBool::new(false);
-        assert_eq!(engine.count_slice(b"aaaabaa", b"ab", &cancel), 1);
+        assert_eq!(engine.count_slice(b"aaaabaa", b"ab", &cancel), Some(1));
     }
 
     #[test]
     fn match_across_chunk_boundary() {
-        let engine = SearchEngine {
-            threads: 2,
-            chunk: 4,
-            prescan: 0,
-        };
+        let engine = SearchEngine::with_config(2, 4, 0);
         let cancel = AtomicBool::new(false);
-        assert_eq!(engine.count_slice(b"0123ABCDEF", b"3A", &cancel), 1);
+        assert_eq!(engine.count_slice(b"0123ABCDEF", b"3A", &cancel), Some(1));
         assert_eq!(
             engine.find_first_slice(b"0123ABCDEF", b"3A", 0, &cancel),
             Some(3)
@@ -137,11 +173,7 @@ mod search_tests {
 
     #[test]
     fn first_match_crossing_prescan_boundary_is_found() {
-        let engine = SearchEngine {
-            threads: 2,
-            chunk: 4,
-            prescan: 4,
-        };
+        let engine = SearchEngine::with_config(2, 4, 4);
         let cancel = AtomicBool::new(false);
         assert_eq!(
             engine.find_first_slice(b"0123ABCDEF", b"3A", 0, &cancel),
@@ -151,13 +183,9 @@ mod search_tests {
 
     #[test]
     fn count_preserves_global_greedy_non_overlap() {
-        let engine = SearchEngine {
-            threads: 2,
-            chunk: 2,
-            prescan: 0,
-        };
+        let engine = SearchEngine::with_config(2, 2, 0);
         let cancel = AtomicBool::new(false);
-        assert_eq!(engine.count_slice(b"abbb", b"bb", &cancel), 1);
+        assert_eq!(engine.count_slice(b"abbb", b"bb", &cancel), Some(1));
     }
 
     #[test]
@@ -168,15 +196,66 @@ mod search_tests {
             engine.find_first_slice(b"find me", b"find", 0, &cancel),
             None
         );
+        assert_eq!(engine.count_slice(b"find me", b"missing", &cancel), None);
+    }
+
+    #[test]
+    fn deterministic_randomized_inputs_match_naive_reference() {
+        let cancel = AtomicBool::new(false);
+        let alphabet = [0u8, 1, 0x41];
+        let mut state = 0x7f4a_7c15_d1ce_4e5b_u64;
+
+        for case in 0..100 {
+            let hay_len = (next_random(&mut state) as usize) % 512;
+            let mut hay = vec![0u8; hay_len];
+            for byte in &mut hay {
+                *byte = alphabet[(next_random(&mut state) as usize) % alphabet.len()];
+            }
+            let needle_len = (next_random(&mut state) as usize % 12) + 1;
+            let needle: Vec<u8> = (0..needle_len)
+                .map(|_| alphabet[(next_random(&mut state) as usize) % alphabet.len()])
+                .collect();
+            let from = if hay.is_empty() {
+                0
+            } else {
+                (next_random(&mut state) as usize) % (hay.len() + 1)
+            };
+            let expected_first = naive_find_first(&hay, &needle, from);
+            let expected_all = naive_overlapping(&hay, &needle, from);
+            let expected_count = Some(naive_greedy_count(&hay, &needle));
+
+            for chunk in [1, 7, 17, 64] {
+                let engine = SearchEngine::with_config(2, chunk, 8);
+                assert_eq!(
+                    engine.find_first_slice(&hay, &needle, from, &cancel),
+                    expected_first,
+                    "case={case} first mismatch hay={hay:?} needle={needle:?} from={from} chunk={chunk}"
+                );
+                let actual = engine.find_all_slice(&hay, &needle, from, usize::MAX, &cancel);
+                assert_eq!(
+                    actual.hits, expected_all,
+                    "case={case} all mismatch chunk={chunk}"
+                );
+                assert_eq!(actual.count, expected_all.len() as u64);
+                assert_eq!(
+                    engine.count_slice(&hay, &needle, &cancel),
+                    expected_count,
+                    "case={case} count mismatch chunk={chunk}"
+                );
+            }
+        }
+    }
+
+    fn next_random(state: &mut u64) -> u64 {
+        *state ^= *state >> 12;
+        *state ^= *state << 25;
+        *state ^= *state >> 27;
+        state.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
     #[test]
     fn find_all_reports_boundary_hits_and_cancellation() {
-        let engine = SearchEngine {
-            threads: 2,
-            chunk: 4,
-            prescan: 0,
-        };
+        let engine = SearchEngine::with_config(2, 4, 0);
         let cancel = AtomicBool::new(false);
         let result = engine.find_all_slice(b"0123ABCDEF", b"3A", 0, 10, &cancel);
         assert_eq!(result.hits, vec![3]);
@@ -186,6 +265,12 @@ mod search_tests {
         let overlaps = engine.find_all_slice(b"aaa", b"aa", 0, 10, &cancel);
         assert_eq!(overlaps.hits, vec![0, 1]);
         assert_eq!(overlaps.count, 2);
+        assert_eq!(engine.count_slice(b"aaa", b"aa", &cancel), Some(1));
+
+        let boundary_overlaps = engine.find_all_slice(b"abbb", b"bb", 0, 10, &cancel);
+        assert_eq!(boundary_overlaps.hits, vec![1, 2]);
+        assert_eq!(boundary_overlaps.count, 2);
+        assert_eq!(engine.count_slice(b"abbb", b"bb", &cancel), Some(1));
 
         let cancelled = AtomicBool::new(true);
         let result = engine.find_all_slice(b"0123ABCDEF", b"3A", 0, 10, &cancelled);

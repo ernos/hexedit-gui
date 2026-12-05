@@ -1,0 +1,20 @@
+[package]
+name = "hexgtk"
+description = "GTK4 vertical slice for the HexForge hex editor"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.83"
+license.workspace = true
+
+[[bin]]
+name = "hexforge"
+path = "src/main.rs"
+
+[dependencies]
+hexcore = { path = "../hexcore" }
+gtk = { package = "gtk4", version = "0.11", default-features = false }
+glib = "0.22"
+gio = "0.22"
+gdk = { package = "gdk4", version = "0.11" }
+pango = "0.22"
+graphene = { package = "graphene-rs", version = "0.22" }

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/hexcore"]
+members = ["crates/hexcore", "crates/hexgtk"]
 resolver = "2"
 
 [workspace.package]

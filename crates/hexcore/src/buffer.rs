@@ -31,8 +31,9 @@ pub trait ByteSource: Send + Sync {
 
     /// Copy up to `buf.len()` bytes starting at `offset`.
     ///
-    /// Returns the number of bytes actually copied, which is short only at EOF.
-    /// Callers must not assume a full read.
+    /// Returns the number of bytes actually copied, which may be short (including
+    /// due to a short OS read). A zero result before `len()` is a contract violation.
+    /// Callers must handle partial reads and must not assume a full read.
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
 
     fn is_empty(&self) -> bool {
@@ -172,12 +173,24 @@ impl ByteSource for PreadCache {
             let page = off / PAGE_SIZE as u64;
             let in_page = (off % PAGE_SIZE as u64) as usize;
             let slot_idx = (page as usize) & self.mask;
+            let page_remaining = (self.len - off).min((PAGE_SIZE - in_page) as u64) as usize;
 
             let mut slot = self.slots[slot_idx].lock().unwrap();
             if !slot.valid || slot.tag != page {
                 let page_start = page * PAGE_SIZE as u64;
-                let want = ((self.len - page_start) as usize).min(PAGE_SIZE);
-                let n = self.file.read_at(&mut slot.data[..want], page_start)?;
+                let want = (self.len - page_start).min(PAGE_SIZE as u64) as usize;
+                let mut n = 0;
+                while n < want {
+                    match self
+                        .file
+                        .read_at(&mut slot.data[n..want], page_start + n as u64)
+                    {
+                        Ok(0) => break,
+                        Ok(got) => n += got,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
                 slot.filled = n;
                 slot.tag = page;
                 slot.valid = true;
@@ -190,10 +203,91 @@ impl ByteSource for PreadCache {
             if avail == 0 {
                 break;
             }
-            let n = avail.min(buf.len() - done);
+            let n = avail.min(buf.len() - done).min(page_remaining);
             buf[done..done + n].copy_from_slice(&slot.data[in_page..in_page + n]);
             done += n;
         }
         Ok(done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom, Write};
+    use std::path::PathBuf;
+
+    fn temp_file(bytes: &[u8]) -> (PathBuf, File) {
+        let path = std::env::temp_dir().join(format!(
+            "hexcore-buffer-{}-{}.bin",
+            std::process::id(),
+            bytes.len()
+        ));
+        let mut f = File::create(&path).unwrap();
+        f.write_all(bytes).unwrap();
+        f.flush().unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        let file = File::open(&path).unwrap();
+        (path, file)
+    }
+
+    #[test]
+    fn pread_cache_reads_across_pages_and_records_hits() {
+        let mut bytes = vec![0u8; PAGE_SIZE + 128];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let (path, file) = temp_file(&bytes);
+        let cache = PreadCache::from_file(file, bytes.len() as u64, 4).unwrap();
+        let mut got = vec![0u8; 100];
+        let offset = PAGE_SIZE as u64 - 37;
+        let n = cache.read_at(offset, &mut got).unwrap();
+        assert_eq!(
+            n,
+            got.len(),
+            "got {n} bytes instead of {}, misses={}, hits={}, buffer={got:?}",
+            got.len(),
+            cache.misses(),
+            cache.hits()
+        );
+        assert_eq!(got, bytes[offset as usize..offset as usize + got.len()]);
+        assert_eq!(cache.misses(), 2);
+        let mut got_again = vec![0u8; 100];
+        assert_eq!(cache.read_at(offset, &mut got_again).unwrap(), 100);
+        assert_eq!(got_again, got);
+        assert_eq!(cache.hits(), 2);
+        drop(cache);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn pread_cache_handles_eof_and_short_last_page() {
+        let bytes = b"short fixture";
+        let (path, file) = temp_file(bytes);
+        let cache = PreadCache::from_file(file, bytes.len() as u64, 2).unwrap();
+        let mut buf = [0u8; 64];
+        assert_eq!(cache.read_at(0, &mut buf).unwrap(), bytes.len());
+        assert_eq!(&buf[..bytes.len()], bytes);
+        assert_eq!(cache.read_at(bytes.len() as u64, &mut buf).unwrap(), 0);
+        drop(cache);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn mmap_rejects_empty_file_and_reads_nonempty() {
+        let path = std::env::temp_dir().join(format!("hexcore-empty-{}.bin", std::process::id()));
+        File::create(&path).unwrap();
+        let err = match MmapSource::open(&path) {
+            Ok(_) => panic!("empty file should not be mmaped"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        std::fs::remove_file(&path).unwrap();
+
+        let bytes = b"mapped bytes";
+        let (path, _) = temp_file(bytes);
+        let map = MmapSource::open(&path).unwrap();
+        assert_eq!(map.slice(), bytes);
+        std::fs::remove_file(&path).unwrap();
     }
 }

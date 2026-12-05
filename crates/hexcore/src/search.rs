@@ -17,6 +17,7 @@
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use memchr::memmem;
@@ -53,6 +54,7 @@ impl FindAll {
 }
 
 pub struct SearchEngine {
+    pool: Arc<rayon::ThreadPool>,
     pub threads: usize,
     pub chunk: usize,
     pub prescan: usize,
@@ -60,15 +62,40 @@ pub struct SearchEngine {
 
 impl Default for SearchEngine {
     fn default() -> Self {
-        Self {
-            threads: rayon::current_num_threads(),
-            chunk: DEFAULT_CHUNK,
-            prescan: DEFAULT_PRESCAN,
-        }
+        Self::with_threads(rayon::current_num_threads())
     }
 }
 
 impl SearchEngine {
+    /// Build an engine with a dedicated Rayon pool. This makes worker-count
+    /// comparisons real and avoids silently depending on Rayon global settings.
+    pub fn with_threads(threads: usize) -> Self {
+        let threads = threads.max(1);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("hex-search-{i}"))
+            .build()
+            .expect("a positive search worker count should create a Rayon pool");
+        Self {
+            pool: Arc::new(pool),
+            threads,
+            chunk: DEFAULT_CHUNK,
+            prescan: DEFAULT_PRESCAN,
+        }
+    }
+
+    /// Configure chunk and prescan sizes, primarily useful for tests and tuning.
+    pub fn with_config(threads: usize, chunk: usize, prescan: usize) -> Self {
+        let mut engine = Self::with_threads(threads);
+        engine.chunk = chunk.max(1);
+        engine.prescan = prescan;
+        engine
+    }
+
+    fn install_pool<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        self.pool.install(f)
+    }
+
     /// Find the first match at or after `from`.
     ///
     /// Returns the absolute offset of the earliest match in the file, not merely
@@ -107,20 +134,22 @@ impl SearchEngine {
         // to the chunk containing its first byte, even when its tail crosses the
         // boundary. This preserves first-hit ordering and finds every boundary hit.
         let n_chunks = hay.len().div_ceil(chunk);
-        let per_chunk: Vec<Option<usize>> = (0..n_chunks)
-            .into_par_iter()
-            .map(|i| {
-                if cancel.load(Ordering::Relaxed) {
-                    return None;
-                }
-                let start = i * chunk;
-                let end = ((i + 1) * chunk).min(hay.len());
-                let scan_end = (end + needle.len().saturating_sub(1)).min(hay.len());
-                memmem::find(&hay[start..scan_end], needle)
-                    .filter(|p| start + *p < end)
-                    .map(|p| start + p)
-            })
-            .collect();
+        let per_chunk: Vec<Option<usize>> = self.install_pool(|| {
+            (0..n_chunks)
+                .into_par_iter()
+                .map(|i| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let start = i * chunk;
+                    let end = ((i + 1) * chunk).min(hay.len());
+                    let scan_end = (end + needle.len().saturating_sub(1)).min(hay.len());
+                    memmem::find(&hay[start..scan_end], needle)
+                        .filter(|p| start + *p < end)
+                        .map(|p| start + p)
+                })
+                .collect()
+        });
 
         if cancel.load(Ordering::Relaxed) {
             return None;
@@ -134,34 +163,35 @@ impl SearchEngine {
 
     /// Count every non-overlapping match in `hay` (the `grep -o` convention: a
     /// self-overlapping pattern like "aa" in "aaa" counts once).
-    pub fn count_slice(&self, hay: &[u8], needle: &[u8], cancel: &AtomicBool) -> u64 {
-        if needle.is_empty() || hay.is_empty() || cancel.load(Ordering::Relaxed) {
-            return 0;
+    pub fn count_slice(&self, hay: &[u8], needle: &[u8], cancel: &AtomicBool) -> Option<u64> {
+        if needle.is_empty() || hay.is_empty() {
+            return Some(0);
         }
-        // Chunk-local `find_iter` cannot preserve greedy non-overlap semantics
-        // because a match accepted at the end of one chunk can overlap the next
-        // chunk's first match. Count sequentially with SIMD `find` and carry the
-        // accepted match's end offset across each search. This is still a native
-        // vectorized scan, and the UI runs it on a worker; cancellation is checked
-        // before each potentially-large scan step.
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        // Global greedy non-overlap is stateful across boundaries. Scan once from
+        // the last accepted match end; memmem::find uses optimized native scanners.
+        // Unlike repeated whole-tail searches, this advances monotonically and stays
+        // linear in the input size even when matches are dense.
         let mut count = 0u64;
-        let mut pos = 0usize;
-        while pos + needle.len() <= hay.len() {
+        let mut cursor = 0usize;
+        while cursor + needle.len() <= hay.len() {
             if cancel.load(Ordering::Relaxed) {
-                return 0;
+                return None;
             }
-            match memmem::find(&hay[pos..], needle) {
+            match memmem::find(&hay[cursor..], needle) {
                 Some(found) => {
-                    pos += found + needle.len();
+                    cursor += found + needle.len();
                     count += 1;
                 }
                 None => break,
             }
         }
         if cancel.load(Ordering::Relaxed) {
-            0
+            None
         } else {
-            count
+            Some(count)
         }
     }
 
@@ -199,33 +229,35 @@ impl SearchEngine {
 
         // Chunks are scanned in parallel but results must be reported in file order,
         // so each chunk returns its own (small) hit list and we concatenate.
-        let per_chunk: Vec<Vec<u64>> = (0..n_chunks)
-            .into_par_iter()
-            .map(|i| {
-                let mut local = Vec::new();
-                if cancel.load(Ordering::Relaxed) {
-                    return local;
-                }
-                let start = i * chunk;
-                let end = ((i + 1) * chunk).min(n);
-                let scan_end = (end + plen - 1).min(n);
-                let mut search_from = start;
-                while search_from < scan_end {
-                    match memmem::find(&hay[search_from..scan_end], needle) {
-                        Some(rel) => {
-                            let found = search_from + rel;
-                            if found >= end {
-                                break;
-                            }
-                            local.push((from + found) as u64);
-                            search_from = found + 1; // allow overlapping matches
-                        }
-                        None => break,
+        let per_chunk: Vec<Vec<u64>> = self.install_pool(|| {
+            (0..n_chunks)
+                .into_par_iter()
+                .map(|i| {
+                    let mut local = Vec::new();
+                    if cancel.load(Ordering::Relaxed) {
+                        return local;
                     }
-                }
-                local
-            })
-            .collect();
+                    let start = i * chunk;
+                    let end = ((i + 1) * chunk).min(n);
+                    let scan_end = (end + plen - 1).min(n);
+                    let mut search_from = start;
+                    while search_from < scan_end {
+                        match memmem::find(&hay[search_from..scan_end], needle) {
+                            Some(rel) => {
+                                let found = search_from + rel;
+                                if found >= end {
+                                    break;
+                                }
+                                local.push((from + found) as u64);
+                                search_from = found + 1; // allow overlapping matches
+                            }
+                            None => break,
+                        }
+                    }
+                    local
+                })
+                .collect()
+        });
 
         let mut count = 0u64;
         for local in per_chunk {
@@ -263,21 +295,36 @@ impl SearchEngine {
         if needle.is_empty() || from >= src.len() {
             return Ok(None);
         }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "search cancelled",
+            ));
+        }
         let plen = needle.len();
         let carry_max = plen - 1;
-        let chunk = self.chunk.max(plen);
+        let chunk = self.chunk.max(plen).max(1);
         let mut buf = vec![0u8; chunk + carry_max];
         let mut carry = 0usize;
         let mut off = from;
 
         while off < src.len() {
             if cancel.load(Ordering::Relaxed) {
-                return Ok(None);
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "search cancelled",
+                ));
             }
             let want = chunk.min((src.len() - off) as usize);
             let n = src.read_at(off, &mut buf[carry..carry + want])?;
             if n == 0 {
-                break;
+                // A zero-byte read before the advertised length is reached violates
+                // ByteSource's EOF contract; report it instead of silently treating
+                // a truncated/inconsistent source as a clean "not found".
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "byte source returned 0 before its advertised length",
+                ));
             }
             let scan_len = carry + n;
             if let Some(p) = memmem::find(&buf[..scan_len], needle) {
@@ -293,6 +340,13 @@ impl SearchEngine {
             carry = keep;
             off += n as u64;
         }
-        Ok(None)
+        if cancel.load(Ordering::Relaxed) {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "search cancelled",
+            ))
+        } else {
+            Ok(None)
+        }
     }
 }

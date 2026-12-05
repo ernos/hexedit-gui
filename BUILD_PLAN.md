@@ -169,14 +169,17 @@ This is the **release verification matrix**, not a claim that those distro tests
 
 **Gate:** do not publish binary compatibility until the glibc symbol floor is checked and every listed distro has a successful launch + smoke test.
 
-### M1 — Core performance spike (2–4 days)
+### M1 — Core performance spike (in progress)
 
-- Finish `hexcore` crate: byte sources, read cache, row formatting, search, cancellation, correctness tests.
-- Bench random page jumps, 60-row redraw formatting, early/late/not-found search at 64/256/512 MiB; test 1/2/4/6 threads and warm/cold cache separately.
-- Test 1-byte, 2-byte, 16-byte, ASCII and boundary-crossing patterns.
-- Output: checked-in benchmark source + recorded environment/results in `benchmarks/BASELINE.md`.
+- Core search correctness hardened: byte-source search distinguishes cancellation (`Interrupted`) from not-found; first-hit and find-all handle prescan/chunk overlap; greedy non-overlap count is separate from overlapping find-all.
+- `SearchEngine` now owns a dedicated Rayon pool; configured worker counts are real, not inferred from global Rayon state.
+- Deterministic randomized differential tests compare first-hit, overlapping find-all, and greedy count to naive references (100 cases × 4 chunk sizes), plus hand-picked boundary/cancel cases. PreadCache tests cover EOF, partial final page, cross-page reads, and hit/miss counters. Current suite: 12 tests pass in 0.08 seconds; strict Clippy passes.
+- Release benchmark supports repeated and deterministic pseudorandom fixtures, sizes 64/256/512 MiB, worker counts 1/2/4/6, a sparse fixture, and 1/2/16-byte query cases. Timed search is explicitly warm-cache; early-hit values print in µs.
+- Output: benchmark source and results in Appendix B below. True cold-storage behavior, repeatable query-size-by-worker tables, sparse `pread` page-cache behavior, and GUI/Pango performance remain outstanding.
 
-**Gate:** targets above are met or revised with explanation; no match boundary omissions; cancellation and stale-result handling pass tests.
+**Preliminary result:** the latest 512 MiB pseudorandom warm-cache no-hit scan was 17.61 ms at 1 worker and 10.83–11.84 ms at 2–6 workers in one median-of-five run; repeated runs vary (the earlier run measured 14.62 ms at 1 worker). The 60-row formatter-only pass was ~1.84 µs. These do not include GTK/Pango/GSK rendering, filesystem I/O cold-start, or disk latency.
+
+**Gate status:** core search and byte-source correctness pass tests; M1 remains in progress pending sparse-file/random-page performance and representative pattern-length benchmarks. Cold storage is not measured. Current host cannot run GTK/Pango benchmarks, so the formatter figure is not a GUI frame-time result.
 
 ### M2 — GTK vertical slice (4–7 days)
 
@@ -261,28 +264,26 @@ M0 is complete; none of these roadmap questions block the v1 implementation.
 
 ## 8. Next action
 
-M0 is complete. Begin M1: harden the core byte-source/search correctness tests, fix per-engine worker configuration, benchmark 512 MiB sparse and random-ish fixtures across representative patterns, and record warm/cold storage conditions. Then start the GTK vertical slice on an environment with GTK4 development packages; this current host is headless and lacks GTK4 headers.
+M0 is complete. M1 is in progress: next add PreadCache/source tests, benchmark sparse-file random page access and representative pattern lengths, and record controlled cold-vs-warm conditions. Then start the GTK vertical slice on an environment with GTK4 development packages; this current host is headless and lacks GTK4 headers.
 
 ---
 
 ## Appendix A — Initial spike files
 
 - `crates/hexcore/src/buffer.rs`: mmap read source + bounded 64 KiB pread page cache.
-- `crates/hexcore/src/search.rs`: SIMD byte search, chunk-boundary handling, cancellation, and parallel first-hit/find-all scans (count semantics are currently sequential).
+- `crates/hexcore/src/search.rs`: SIMD byte search, chunk-boundary handling, explicit cancellation, and parallel first-hit/find-all scans (greedy count remains a sequential correctness path).
 - `crates/hexcore/src/format.rs`: reusable row formatter and regression tests.
 - `crates/hexcore/src/bin/bench.rs`: random row formatting, viewport formatting, and basic search microbenchmark.
 
 The initial spike is exploratory, not production-ready. Review correctness and edge cases before relying on its numbers. Its synthetic uniform data and warm mmap do not represent cold storage or arbitrary search workloads.
 
-## Appendix B — Verified references and preliminary measured spike
+## Appendix B — Verified references and M1 preliminary measured spike
 
 ### GTK4
 
 - Ubuntu 22.04 ships GTK 4.6.9; its runtime package declares `libc6 >= 2.34`: [Ubuntu Jammy libgtk-4-1 package page](https://packages.ubuntu.com/jammy/libgtk-4-1).
 - GTK4 `GtkSnapshot.append_layout` is in the GTK 4.0 API: [GTK docs](https://docs.gtk.org/gtk4/method.Snapshot.append_layout.html).
 - GTK text/rendering and distro matrix details are based on the completed GTK4 research report; re-verify the exact secondary distro release versions before publishing a support promise.
-
-### Core microbenchmark (preliminary, not a release claim)
 
 ### Wasmtime plugin sandbox
 
@@ -296,14 +297,25 @@ The initial spike is exploratory, not production-ready. Review correctness and e
 
 ### Core microbenchmark (preliminary, not a release claim)
 
-Environment: Ubuntu 26.10 x86_64 VM, kernel 7.3.0-11, 6 vCPUs, Rust 1.100.1, release profile, synthetic 256 MiB file filled with repeated `0x41`, mmap/page cache warm. This is a formatter/search microbenchmark only—no GTK/Pango draw and no disk-cold claim.
+Environment: Ubuntu 26.10 x86_64 VM, kernel 7.3.0-11, 6 reported vCPUs, Rust 1.100.1, release profile. Dense synthetic fixtures contain deterministic pseudorandom bytes; every mapped page was touched before search timing, so this is a **warm-cache CPU benchmark**. Search buffer is copied to owned memory before timing. Each full-search scenario is measured 5 times after warm-up; displayed value is median. No GTK/Pango/GSK, no cold-storage test, and no controlled CPU isolation. Benchmark source: `crates/hexcore/src/bin/bench.rs`.
 
-| Test | Result | Caveat |
-|---|---:|---|
-| 10,000 random row formats | 1.13 µs/row | Formatter only, mapped synthetic uniform data |
-| 60-row formatter loop | 1.04 µs/page | Does not include GTK snapshot/text shaping |
-| Near hit (offset 1 KiB) | 0.013 ms | In-memory, warm cache; not general UI latency |
-| Late hit | 5.68 ms | Full-file data already warm |
-| Not found | 6.39 ms | Synthetic repeated data is especially favorable; SIMD may short-circuit many candidate bytes |
+| File size | Workers | Early hit (~1 KiB) | Late hit (~EOF) | No hit | 60-row format-only |
+|---:|---:|---:|---:|---:|---:|
+| 64 MiB | 1 | 0.160 µs | 2.383 ms | 2.971 ms | 1.63 µs/page |
+| 64 MiB | 2 | 0.130 µs | 1.375 ms | 1.150 ms | — |
+| 64 MiB | 4 | 0.120 µs | 1.267 ms | 1.079 ms | — |
+| 64 MiB | 6 | 0.141 µs | 1.150 ms | 0.996 ms | — |
+| 256 MiB | 1 | 0.120 µs | 8.125 ms | 8.380 ms | 1.63 µs/page |
+| 256 MiB | 2 | 0.130 µs | 6.330 ms | 6.125 ms | — |
+| 256 MiB | 4 | 0.141 µs | 6.447 ms | 7.365 ms | — |
+| 256 MiB | 6 | 0.100 µs | 5.330 ms | 5.250 ms | — |
+| 512 MiB | 1 | 0.160 µs | 20.335 ms | 17.609 ms | 1.84 µs/page |
+| 512 MiB | 2 | 0.130 µs | 12.069 ms | 11.837 ms | — |
+| 512 MiB | 4 | 0.100 µs | 11.523 ms | 10.833 ms | — |
+| 512 MiB | 6 | 0.140 µs | 13.306 ms | 11.719 ms | — |
 
-Initial tests revealed chunk/prescan boundary and globally non-overlapping count bugs; fixes and regression tests now cover those cases. `SearchEngine.threads` is not wired to a local Rayon pool, so the benchmark did **not** compare 1/2/4/6 worker settings. Treat these numbers as a prototype datapoint only. Next benchmark must use random-ish data, include correctness oracles, and measure multiple patterns/hit positions before recording a baseline.
+The full-file-equivalent rates are only a rough way to compare the late/no-hit rows and are not an end-to-end search speed guarantee. Near-hit results are sub-microsecond in this in-memory function and are not equivalent to a UI keystroke-to-highlight latency.
+
+The 512 MiB sparse fixture produced ~0.04–0.09 µs per mapped random 4 KiB page probe after all pages were touched. This is a warm zero-filled mapping result, not cold disk latency. Pattern-size microbenchmarks now cover 1, 2, and 16 bytes near a planted offset; for the 1-byte pattern, a matching byte can appear a few bytes before the planted location, so the first match is not guaranteed to be the planted offset. The 2-/16-byte cases locate the planted occurrence in the observed run.
+
+Initial tests exposed chunk/prescan boundary and globally non-overlapping count bugs; fixes have regression coverage. Randomized differential tests and strict test/lint runs pass. Worker counts use separate per-engine Rayon pools. True cold-disk measurement, repeated query-size tables by file size/worker count, longer controlled run repetitions, sparse-file `pread` cache behavior, and GUI/Pango frame timings remain before this becomes a release baseline.
