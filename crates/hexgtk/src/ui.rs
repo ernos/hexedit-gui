@@ -28,11 +28,25 @@ const TOP_PAD: f32 = 8.0;
 const MONO_FONT: &str = "Monospace 10";
 const SEARCH_RESULT_CAP: usize = 4096;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct AppSettings {
     backup_on_save: bool,
     edit_mode_by_default: bool,
     disabled_plugins: Vec<String>,
+    window_width: i32,
+    window_height: i32,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            backup_on_save: false,
+            edit_mode_by_default: false,
+            disabled_plugins: Vec::new(),
+            window_width: 1180,
+            window_height: 760,
+        }
+    }
 }
 
 impl AppSettings {
@@ -73,6 +87,12 @@ impl AppSettings {
                     settings.disabled_plugins.sort();
                     settings.disabled_plugins.dedup();
                 }
+                "window_width" => {
+                    if let Ok(v) = raw.parse::<i32>() { settings.window_width = v; }
+                }
+                "window_height" => {
+                    if let Ok(v) = raw.parse::<i32>() { settings.window_height = v; }
+                }
                 _ => {}
             }
         }
@@ -87,10 +107,12 @@ impl AppSettings {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let text = format!(
-            "backup_on_save={}\nedit_mode_by_default={}\ndisabled_plugins={}\n",
+            "backup_on_save={}\nedit_mode_by_default={}\ndisabled_plugins={}\nwindow_width={}\nwindow_height={}\n",
             self.backup_on_save,
             self.edit_mode_by_default,
-            self.disabled_plugins.join(",")
+            self.disabled_plugins.join(","),
+            self.window_width,
+            self.window_height,
         );
         std::fs::write(path, text).map_err(|e| e.to_string())
     }
@@ -246,6 +268,24 @@ impl AppState {
                 cancel: None,
             })),
         }
+    }
+
+    pub fn window_size(&self) -> (i32, i32) {
+        let s = self.inner.borrow();
+        (s.settings.window_width.clamp(600, 8000), s.settings.window_height.clamp(400, 8000))
+    }
+
+    pub fn save_window_size(&self, width: i32, height: i32) {
+        if width < 200 || height < 200 {
+            return;
+        }
+        let mut s = self.inner.borrow_mut();
+        if s.settings.window_width == width && s.settings.window_height == height {
+            return;
+        }
+        s.settings.window_width = width;
+        s.settings.window_height = height;
+        let _ = s.settings.save();
     }
 
     fn len(&self) -> u64 {
@@ -1818,15 +1858,21 @@ pub fn build_main_window_with_path(
     header.append(&edit_mode_check);
     header.append(&title_label);
     header.append(&goto_entry);
-    header.append(&history_combo);
-    header.append(&search_mode_combo);
-    header.append(&search_entry);
-    header.append(&previous_button);
-    header.append(&find_button);
-    header.append(&count_button);
-    header.append(&search_result_label);
-    header.append(&wrap_check);
-    header.append(&cancel_button);
+
+    let search_bar = GtkBox::new(Orientation::Horizontal, 8);
+    search_bar.set_margin_start(10);
+    search_bar.set_margin_end(10);
+    search_bar.set_margin_top(0);
+    search_bar.set_margin_bottom(8);
+    search_bar.append(&history_combo);
+    search_bar.append(&search_mode_combo);
+    search_bar.append(&search_entry);
+    search_bar.append(&previous_button);
+    search_bar.append(&find_button);
+    search_bar.append(&count_button);
+    search_bar.append(&search_result_label);
+    search_bar.append(&wrap_check);
+    search_bar.append(&cancel_button);
 
     let content = GtkBox::new(Orientation::Horizontal, 0);
     let scrollbar = gtk::Scrollbar::new(Orientation::Vertical, None::<&gtk::Adjustment>);
@@ -1910,6 +1956,7 @@ pub fn build_main_window_with_path(
     status.add_css_class("dim-label");
 
     root.append(&header);
+    root.append(&search_bar);
     root.append(&Separator::new(Orientation::Horizontal));
     root.append(&content);
     root.append(&Separator::new(Orientation::Horizontal));
@@ -2022,6 +2069,8 @@ pub fn build_main_window_with_path(
     let window_for_close = window.clone();
     let grid_for_close = grid.clone();
     window.connect_close_request(move |_| {
+        let (w, h) = (window_for_close.width(), window_for_close.height());
+        state_for_close.save_window_size(w, h);
         let dirty = state_for_close
             .inner
             .borrow()
@@ -3568,10 +3617,12 @@ mod imp {
     impl WidgetImpl for HexGridWidget {
         fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
             match orientation {
-                gtk::Orientation::Horizontal => (980, 980, -1, -1),
+                // Minimum is small so the window can shrink; natural is wide enough
+                // for the comment column. The ScrolledWindow provides horizontal scroll.
+                gtk::Orientation::Horizontal => (400, 1400, -1, -1),
                 // The widget is virtual: never make its natural height depend on
                 // file length. Scrolling is in row units through GtkAdjustment.
-                gtk::Orientation::Vertical => (480, 480, -1, -1),
+                gtk::Orientation::Vertical => (200, 480, -1, -1),
                 _ => unreachable!(),
             }
         }

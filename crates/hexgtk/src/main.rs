@@ -59,11 +59,13 @@ fn initial_file_from_sources(
 
 fn build_ui(app: &Application, initial_file: Option<PathBuf>) {
     let state = ui::AppState::new();
+    let (width, height) = state.window_size();
     let window = ApplicationWindow::builder()
         .application(app)
         .title("HexForge")
-        .default_width(1180)
-        .default_height(760)
+        .default_width(width)
+        .default_height(height)
+        .resizable(true)
         .build();
     window.set_child(Some(&ui::build_main_window_with_path(
         &window,
