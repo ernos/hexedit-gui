@@ -11,9 +11,11 @@
 //! - [`format`]  — the per-frame row formatter (hex + ASCII + colour runs).
 
 pub mod buffer;
+pub mod document;
 pub mod format;
 pub mod search;
 
 pub use buffer::{ByteSource, MmapSource, PreadCache, PAGE_SIZE};
+pub use document::{ByteEdit, EditableDocument, SaveOutcome};
 pub use format::{classify, ByteClass, RowFormatter};
 pub use search::{FindAll, SearchEngine};

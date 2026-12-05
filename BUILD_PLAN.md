@@ -192,13 +192,14 @@ This is the **release verification matrix**, not a claim that those distro tests
 
 **Remaining M2 gate:** implement/refine pixel-level rendering verification; visually inspect viewport and interactions; profile 60-row Pango/GSK redraw below 16 ms on supported hardware; ensure scrolling does not touch bytes outside visible rows; add a CI/Xvfb smoke test; run one real Wayland or X11 desktop pass. Custom accessibility role/children are not yet exposed, and the current Pango layouts/row strings are recreated each snapshot rather than ring-cached. Keyboard editing, insert/overwrite, copy/paste, reverse-search, wrap, and dirty-buffer support are outside this first M2 slice.
 
-### M3 — Editing safety (4–6 days)
+### M3 — Editing safety (in progress)
 
-- Dirty-page overlay, nibble editing, selection/copy/paste, undo/redo, save-as and atomic replace.
-- File-change conflict detection and clear unsaved-change prompt.
-- Open unknown files read-only by default; only ordinary regular files are editable in v1.
+- Added `EditableDocument`: regular-file-only, fixed-size, positional-read base plus sparse 64 KiB dirty-page overlays. Source file is unchanged until explicit Save.
+- Added `ByteEdit` transactions, one-nibble-at-a-time overwrite, undo/redo, dirty-byte tracking, and stale-edit checks. Save writes a same-directory `create_new` temporary file, fsyncs, preserves mode and atime/mtime where possible, rechecks device/inode/size/mtime/ctime, then renames and reopens. On a conflict/error, dirty overlay remains and temp is cleaned.
+- GTK now has Save/Undo/Redo controls, dirty marker, high/low nibble caret/editing, Ctrl+Z/Ctrl+Y, and a Save/Discard/Cancel close prompt. Open refuses dirty replacement for now; Save As, copy/paste and a discard prompt before Open remain unimplemented.
+- Core tests cover original source unchanged before save, overlay reads, transaction undo/redo, byte revert semantics, successful save + clean history, external replacement conflict refusal, temp cleanup, mode preservation, EOF/directory rejection. Current workspace: 18 tests pass; strict Clippy passes. GTK compiles and Xvfb fixture smoke remains live; Mesa DRI3 warning noted.
 
-**Gate:** fault-injection tests for short reads/write failures, save interruption, external replace, and undo invariants. Test never modifies source until explicit save.
+**Gate status:** core happy-path and conflict tests pass, but M3 is **not complete**. Still required: save-failure injection/rename interruption tests; metadata/ownership and symlink policy review; close-dialog and edit interactions driven under UI automation; Save As or an explicit scope decision; Open-with-dirty confirmation; keyboard/mouse matrix; real desktop test. Avoid claiming crash-safe recovery/journaling—this is atomic temp/rename only, and filesystem/power-loss semantics vary.
 
 ### M4 — Search and analysis UX (3–5 days)
 
@@ -266,7 +267,7 @@ M0 is complete; none of these roadmap questions block the v1 implementation.
 
 ## 8. Next action
 
-M0 is complete. M1 core search/source tests and warm-cache benchmarks have advanced, though cold-storage measurement remains. M2 is in progress: build now succeeds against GTK 4.24.1 and Xvfb fixture startup works, but screenshot/visual review and real-desktop behavior remain unverified. Next implement/test reliable screenshot capture, fix any observed layout/input issues, profile Pango/GSK redraws, then run one real Wayland/X11 pass.
+M0 support contract is complete; M1 cold-storage benchmarking and M2 visual/real-desktop validation remain open. M3 core overlay/undo/save tests pass and the GTK edit/save path compiles, but UI automation and injected save-failure tests are outstanding. Next add fault injection for temp write/fsync/rename failures, explicitly decide Save As vs overwrite-only, automate nibble edit→undo→save/reopen and close/open dirty prompts, and validate on a real Wayland/X11 session. Do not call M3 complete until those safety gates pass.
 
 ---
 

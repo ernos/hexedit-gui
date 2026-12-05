@@ -13,7 +13,7 @@ use gtk::{
     Align, ApplicationWindow, Box as GtkBox, Button, Entry, FileChooserAction, FileChooserNative,
     Label, Orientation, PolicyType, ResponseType, ScrolledWindow, Separator, Widget,
 };
-use hexcore::{ByteSource, MmapSource, SearchEngine};
+use hexcore::{ByteSource, EditableDocument, SearchEngine};
 
 const BYTES_PER_ROW: usize = 16;
 const ROW_HEIGHT: f32 = 20.0;
@@ -29,15 +29,19 @@ pub struct AppState {
 }
 
 struct DocumentState {
-    source: Option<Arc<MmapSource>>,
+    document: Option<Arc<std::sync::Mutex<EditableDocument>>>,
     path: Option<PathBuf>,
     file_len: u64,
     top_row: u64,
     caret: u64,
+    nibble_high: bool,
     highlighter: Option<u64>,
     adjustment: Option<gtk::Adjustment>,
     status: Option<Label>,
     title_label: Option<Label>,
+    save_button: Option<Button>,
+    undo_button: Option<Button>,
+    redo_button: Option<Button>,
     worker_generation: u64,
     cancel: Option<Arc<AtomicBool>>,
 }
@@ -46,15 +50,19 @@ impl AppState {
     pub fn new() -> Self {
         Self {
             inner: Rc::new(RefCell::new(DocumentState {
-                source: None,
+                document: None,
                 path: None,
                 file_len: 0,
                 top_row: 0,
                 caret: 0,
+                nibble_high: true,
                 highlighter: None,
                 adjustment: None,
                 status: None,
                 title_label: None,
+                save_button: None,
+                undo_button: None,
+                redo_button: None,
                 worker_generation: 0,
                 cancel: None,
             })),
@@ -65,15 +73,111 @@ impl AppState {
         self.inner.borrow().file_len
     }
 
+    fn update_edit_actions(state: &DocumentState) {
+        let dirty = state
+            .document
+            .as_ref()
+            .is_some_and(|doc| doc.lock().map(|d| d.is_dirty()).unwrap_or(false));
+        let can_undo = state
+            .document
+            .as_ref()
+            .is_some_and(|doc| doc.lock().map(|d| d.undo_depth() > 0).unwrap_or(false));
+        let can_redo = state
+            .document
+            .as_ref()
+            .is_some_and(|doc| doc.lock().map(|d| d.redo_depth() > 0).unwrap_or(false));
+        if let Some(button) = &state.save_button {
+            button.set_sensitive(dirty);
+        }
+        if let Some(button) = &state.undo_button {
+            button.set_sensitive(can_undo);
+        }
+        if let Some(button) = &state.redo_button {
+            button.set_sensitive(can_redo);
+        }
+        if let Some(label) = &state.title_label {
+            let name = state
+                .path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "No file open".into());
+            let title = if dirty { format!("● {name}") } else { name };
+            label.set_text(&title);
+        }
+    }
+
+    fn undo(&self, grid: &HexGrid) -> Result<(), String> {
+        let state = self.inner.borrow_mut();
+        let document = state
+            .document
+            .clone()
+            .ok_or_else(|| "No document open".to_string())?;
+        {
+            let mut document = document
+                .lock()
+                .map_err(|_| "Document lock poisoned".to_string())?;
+            document.undo().map_err(|e| e.to_string())?;
+        }
+        Self::update_edit_actions(&state);
+        set_status(&state, "Undo");
+        drop(state);
+        grid.queue_draw();
+        Ok(())
+    }
+
+    fn redo(&self, grid: &HexGrid) -> Result<(), String> {
+        let state = self.inner.borrow_mut();
+        let document = state
+            .document
+            .clone()
+            .ok_or_else(|| "No document open".to_string())?;
+        {
+            let mut document = document
+                .lock()
+                .map_err(|_| "Document lock poisoned".to_string())?;
+            document.redo().map_err(|e| e.to_string())?;
+        }
+        Self::update_edit_actions(&state);
+        set_status(&state, "Redo");
+        drop(state);
+        grid.queue_draw();
+        Ok(())
+    }
+
+    fn save(&self, grid: &HexGrid) -> Result<(), String> {
+        let state = self.inner.borrow_mut();
+        let document = state
+            .document
+            .clone()
+            .ok_or_else(|| "No document open".to_string())?;
+        let outcome = {
+            let mut document = document
+                .lock()
+                .map_err(|_| "Document lock poisoned".to_string())?;
+            document.save().map_err(|e| e.to_string())?
+        };
+        Self::update_edit_actions(&state);
+        set_status(
+            &state,
+            &format!(
+                "Saved {} bytes ({} changed)",
+                outcome.bytes_written, outcome.dirty_bytes
+            ),
+        );
+        drop(state);
+        grid.queue_draw();
+        Ok(())
+    }
+
     fn open_path(&self, path: PathBuf, grid: &HexGrid) -> Result<(), String> {
-        let source = MmapSource::open(&path).map_err(|e| e.to_string())?;
-        let len = source.len();
+        let document = EditableDocument::open(&path).map_err(|e| e.to_string())?;
+        let len = document.len();
         {
             let mut state = self.inner.borrow_mut();
             if let Some(cancel) = state.cancel.take() {
                 cancel.store(true, Ordering::Relaxed);
             }
-            state.source = Some(Arc::new(source));
+            state.document = Some(Arc::new(std::sync::Mutex::new(document)));
             state.path = Some(path.clone());
             state.file_len = len;
             state.top_row = 0;
@@ -123,9 +227,9 @@ impl AppState {
         if pattern.is_empty() {
             return;
         }
-        let (source, from, generation, cancel) = {
+        let (document, from, generation, cancel) = {
             let mut state = self.inner.borrow_mut();
-            let Some(source) = state.source.clone() else {
+            let Some(document) = state.document.clone() else {
                 set_status(&state, "Open a file before searching");
                 return;
             };
@@ -136,7 +240,7 @@ impl AppState {
             state.cancel = Some(cancel.clone());
             state.worker_generation = state.worker_generation.wrapping_add(1);
             (
-                source,
+                document,
                 state.caret.saturating_add(1),
                 state.worker_generation,
                 cancel,
@@ -189,9 +293,12 @@ impl AppState {
         });
         thread::spawn(move || {
             let engine = SearchEngine::with_threads(2);
-            let result = engine
-                .find_first_source(source.as_ref(), &pattern, from, &cancel)
-                .map_err(|error| error.to_string());
+            let result = match document.lock() {
+                Ok(document) => engine
+                    .find_first_source(&*document, &pattern, from, &cancel)
+                    .map_err(|error| error.to_string()),
+                Err(_) => Err("Document lock poisoned".to_string()),
+            };
             let _ = sender.send(result);
         });
     }
@@ -241,6 +348,12 @@ pub fn build_main_window_with_path(
     header.set_margin_bottom(8);
 
     let open_button = Button::with_label("Open");
+    let save_button = Button::with_label("Save");
+    save_button.set_sensitive(false);
+    let undo_button = Button::with_label("Undo");
+    undo_button.set_sensitive(false);
+    let redo_button = Button::with_label("Redo");
+    redo_button.set_sensitive(false);
     let goto_entry = Entry::builder()
         .placeholder_text("Go to offset (hex, e.g. 1A2F)")
         .width_chars(24)
@@ -256,6 +369,9 @@ pub fn build_main_window_with_path(
     title_label.set_width_chars(24);
 
     header.append(&open_button);
+    header.append(&save_button);
+    header.append(&undo_button);
+    header.append(&redo_button);
     header.append(&title_label);
     header.append(&goto_entry);
     header.append(&search_entry);
@@ -300,6 +416,9 @@ pub fn build_main_window_with_path(
         state.adjustment = Some(adjustment.clone());
         state.status = Some(status);
         state.title_label = Some(title_label);
+        state.save_button = Some(save_button.clone());
+        state.undo_button = Some(undo_button.clone());
+        state.redo_button = Some(redo_button.clone());
     }
 
     let state_for_scroll = app_state.clone();
@@ -309,10 +428,100 @@ pub fn build_main_window_with_path(
         grid_for_scroll.queue_draw();
     });
 
+    let state_for_save = app_state.clone();
+    let grid_for_save = grid.clone();
+    save_button.connect_clicked(move |_| {
+        if let Err(error) = state_for_save.save(&grid_for_save) {
+            let state = state_for_save.inner.borrow();
+            set_status(&state, &format!("Save failed: {error}"));
+        }
+    });
+
+    let state_for_undo = app_state.clone();
+    let grid_for_undo = grid.clone();
+    undo_button.connect_clicked(move |_| {
+        if let Err(error) = state_for_undo.undo(&grid_for_undo) {
+            let state = state_for_undo.inner.borrow();
+            set_status(&state, &format!("Undo failed: {error}"));
+        }
+    });
+
+    let state_for_redo = app_state.clone();
+    let grid_for_redo = grid.clone();
+    redo_button.connect_clicked(move |_| {
+        if let Err(error) = state_for_redo.redo(&grid_for_redo) {
+            let state = state_for_redo.inner.borrow();
+            set_status(&state, &format!("Redo failed: {error}"));
+        }
+    });
+
+    let state_for_close = app_state.clone();
+    let window_for_close = window.clone();
+    let grid_for_close = grid.clone();
+    window.connect_close_request(move |_| {
+        let dirty = state_for_close
+            .inner
+            .borrow()
+            .document
+            .as_ref()
+            .is_some_and(|doc| doc.lock().map(|d| d.is_dirty()).unwrap_or(false));
+        if !dirty {
+            return glib::Propagation::Proceed;
+        }
+        let dialog = gtk::MessageDialog::builder()
+            .transient_for(&window_for_close)
+            .modal(true)
+            .message_type(gtk::MessageType::Warning)
+            .buttons(gtk::ButtonsType::None)
+            .text("Unsaved changes")
+            .secondary_text("Save your edits before closing?")
+            .build();
+        dialog.add_button("Save", gtk::ResponseType::Accept);
+        dialog.add_button("Discard", gtk::ResponseType::Reject);
+        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+        let state = state_for_close.clone();
+        let grid = grid_for_close.clone();
+        let window_after_dialog = window_for_close.clone();
+        dialog.connect_response(move |dialog, response| {
+            match response {
+                gtk::ResponseType::Accept => {
+                    if state.save(&grid).is_ok() {
+                        if let Some(app) = window_after_dialog.application() {
+                            app.quit();
+                        }
+                    }
+                }
+                gtk::ResponseType::Reject => {
+                    if let Some(app) = window_after_dialog.application() {
+                        app.quit();
+                    }
+                }
+                _ => {}
+            }
+            dialog.close();
+        });
+        dialog.present();
+        glib::Propagation::Stop
+    });
+
     let state_for_open = app_state.clone();
     let window_for_open = window.clone();
     let grid_for_open = grid.clone();
     open_button.connect_clicked(move |_| {
+        let dirty = state_for_open
+            .inner
+            .borrow()
+            .document
+            .as_ref()
+            .is_some_and(|doc| doc.lock().map(|d| d.is_dirty()).unwrap_or(false));
+        if dirty {
+            let state = state_for_open.inner.borrow();
+            set_status(
+                &state,
+                "Unsaved changes — use Save before opening another file",
+            );
+            return;
+        }
         let chooser = FileChooserNative::new(
             Some("Open binary file"),
             Some(&window_for_open),
@@ -554,7 +763,7 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
     let height = widget.height().max(1) as f32;
     let visible_rows =
         ((height - TOP_PAD - ROW_HEIGHT * 2.0).max(0.0) / ROW_HEIGHT).ceil() as u64 + 1;
-    let source = state.source.clone();
+    let document = state.document.clone();
     let top = state.top_row;
     let file_len = state.file_len;
     let cell_color = widget.style_context().color();
@@ -585,8 +794,12 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
             break;
         }
         bytes.fill(0);
-        let valid = if let Some(source) = &source {
-            source.read_at(offset, &mut bytes).unwrap_or(0)
+        let valid = if let Some(document) = &document {
+            document
+                .lock()
+                .ok()
+                .and_then(|d| d.read_at(offset, &mut bytes).ok())
+                .unwrap_or(0)
         } else {
             0
         };
@@ -607,10 +820,15 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
         let caret_row = state.caret / BYTES_PER_ROW as u64;
         let caret_col = (state.caret % BYTES_PER_ROW as u64) as usize;
         if caret_row == row {
+            let nibble_x = if state.nibble_high {
+                0.0
+            } else {
+                HEX_CELL_WIDTH / 2.0
+            };
             let rect = gtk::graphene::Rect::new(
-                x_hex + caret_col as f32 * HEX_CELL_WIDTH,
+                x_hex + caret_col as f32 * HEX_CELL_WIDTH + nibble_x,
                 y - ROW_HEIGHT + 3.0,
-                HEX_CELL_WIDTH,
+                HEX_CELL_WIDTH / 2.0,
                 ROW_HEIGHT,
             );
             snapshot.append_color(&selected_bg, &rect);
@@ -666,30 +884,125 @@ fn handle_key(
     let page_size = page_rows(&state);
     let byte_column = state.caret % BYTES_PER_ROW as u64;
     let row_step = 1u64;
-    let _ = mods; // Reserved for future nibble/word navigation bindings.
-    match key {
-        Key::Up => {
-            let row = state.caret / BYTES_PER_ROW as u64;
-            state.caret = row.saturating_sub(row_step) * BYTES_PER_ROW as u64 + byte_column;
+
+    if mods.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+        match key {
+            Key::z | Key::Z => {
+                drop(state);
+                let result = if mods.contains(gtk::gdk::ModifierType::SHIFT_MASK) {
+                    app.redo(&HexGrid {
+                        widget: widget.clone(),
+                    })
+                } else {
+                    app.undo(&HexGrid {
+                        widget: widget.clone(),
+                    })
+                };
+                if let Err(error) = result {
+                    let state = app.inner.borrow();
+                    set_status(&state, &format!("Undo/redo failed: {error}"));
+                }
+                return true;
+            }
+            Key::y | Key::Y => {
+                drop(state);
+                if let Err(error) = app.redo(&HexGrid {
+                    widget: widget.clone(),
+                }) {
+                    let state = app.inner.borrow();
+                    set_status(&state, &format!("Redo failed: {error}"));
+                }
+                return true;
+            }
+            _ => {}
         }
-        Key::Down => {
-            let row = state.caret / BYTES_PER_ROW as u64;
-            state.caret = (row + row_step) * BYTES_PER_ROW as u64 + byte_column;
-            state.caret = state.caret.min(file_len - 1);
+    }
+
+    if let Some(value) = key.to_unicode().and_then(|c| c.to_digit(16)) {
+        let document = state.document.clone().expect("file open implies document");
+        let mut document = match document.lock() {
+            Ok(document) => document,
+            Err(_) => {
+                set_status(&state, "Document lock poisoned");
+                return true;
+            }
+        };
+        let before = match document.read_byte(state.caret) {
+            Ok(byte) => byte,
+            Err(error) => {
+                set_status(&state, &format!("Read failed: {error}"));
+                return true;
+            }
+        };
+        let after = if state.nibble_high {
+            (before & 0x0f) | ((value as u8) << 4)
+        } else {
+            (before & 0xf0) | (value as u8)
+        };
+        let offset = state.caret;
+        if let Err(error) = document.apply_edit(offset, before, after) {
+            set_status(&state, &format!("Edit failed: {error}"));
+            return true;
         }
-        Key::Left => state.caret = state.caret.saturating_sub(1),
-        Key::Right => state.caret = state.caret.saturating_add(1).min(file_len - 1),
-        Key::Page_Up => state.caret = state.caret.saturating_sub(page_size * BYTES_PER_ROW as u64),
-        Key::Page_Down => {
-            state.caret = state
-                .caret
-                .saturating_add(page_size * BYTES_PER_ROW as u64)
-                .min(file_len - 1)
+        state.nibble_high = !state.nibble_high;
+        if state.nibble_high {
+            state.caret = state.caret.saturating_add(1).min(file_len - 1);
         }
-        Key::Home => state.caret = 0,
-        Key::End => state.caret = file_len - 1,
-        Key::Escape => state.highlighter = None,
-        _ => return false,
+        AppState::update_edit_actions(&state);
+        set_status(
+            &state,
+            &format!(
+                "Edited 0x{offset:X}; {} nibble",
+                if state.nibble_high { "high" } else { "low" }
+            ),
+        );
+    } else {
+        match key {
+            Key::Up => {
+                let row = state.caret / BYTES_PER_ROW as u64;
+                state.caret = row.saturating_sub(row_step) * BYTES_PER_ROW as u64 + byte_column;
+            }
+            Key::Down => {
+                let row = state.caret / BYTES_PER_ROW as u64;
+                state.caret =
+                    ((row + row_step) * BYTES_PER_ROW as u64 + byte_column).min(file_len - 1);
+            }
+            Key::Left => {
+                if !state.nibble_high {
+                    state.nibble_high = true;
+                } else if state.caret > 0 {
+                    state.caret -= 1;
+                    state.nibble_high = false;
+                }
+            }
+            Key::Right => {
+                if state.nibble_high {
+                    state.nibble_high = false;
+                } else {
+                    state.caret = state.caret.saturating_add(1).min(file_len - 1);
+                    state.nibble_high = true;
+                }
+            }
+            Key::Page_Up => {
+                state.caret = state.caret.saturating_sub(page_size * BYTES_PER_ROW as u64)
+            }
+            Key::Page_Down => {
+                state.caret = state
+                    .caret
+                    .saturating_add(page_size * BYTES_PER_ROW as u64)
+                    .min(file_len - 1)
+            }
+            Key::Home => {
+                state.caret = 0;
+                state.nibble_high = true;
+            }
+            Key::End => {
+                state.caret = file_len - 1;
+                state.nibble_high = false;
+            }
+            Key::Escape => state.highlighter = None,
+            _ => return false,
+        }
     }
     let row = state.caret / BYTES_PER_ROW as u64;
     if row < state.top_row {
