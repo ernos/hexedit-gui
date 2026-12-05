@@ -138,7 +138,6 @@ These are requested features, not implemented. Add tests and update this list
 when one lands.
 
 1. Plugin Support
-2. Scroll Up/Down should do Page UP/Page Down
 
 ## Deferred / out of scope (do not add silently)
 

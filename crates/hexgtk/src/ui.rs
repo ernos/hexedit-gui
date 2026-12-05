@@ -137,6 +137,7 @@ struct DocumentState {
     path: Option<PathBuf>,
     file_len: u64,
     top_row: u64,
+    visible_rows: u64,
     caret: u64,
     nibble_high: bool,
     caret_pane: CaretPane,
@@ -173,6 +174,7 @@ impl AppState {
                 path: None,
                 file_len: 0,
                 top_row: 0,
+                visible_rows: 16,
                 caret: 0,
                 nibble_high: true,
                 caret_pane: CaretPane::Hex,
@@ -371,7 +373,8 @@ impl AppState {
             state.highlighter = None;
             state.worker_generation = state.worker_generation.wrapping_add(1);
             if let Some(adjustment) = &state.adjustment {
-                adjustment.configure(0.0, 0.0, row_count(len).max(1) as f64, 1.0, 16.0, 1.0);
+                let page = state.visible_rows.max(1) as f64;
+                adjustment.configure(0.0, 0.0, row_count(len).max(1) as f64, 1.0, page, page);
             }
             if let Some(label) = &state.title_label {
                 label.set_text(&path.display().to_string());
@@ -909,12 +912,36 @@ fn row_count(len: u64) -> u64 {
     len.div_ceil(BYTES_PER_ROW as u64)
 }
 
+fn visible_rows_from_height(height: i32) -> u64 {
+    ((height as f32 - TOP_PAD).max(ROW_HEIGHT) / ROW_HEIGHT).floor() as u64
+}
+
 fn page_rows(state: &DocumentState) -> u64 {
-    state
-        .adjustment
-        .as_ref()
-        .map(|a| a.page_size().max(1.0) as u64)
-        .unwrap_or(1)
+    state.visible_rows.max(1)
+}
+
+impl AppState {
+    fn scroll_pages(&self, direction: f64, grid: &HexGrid) {
+        let mut state = self.inner.borrow_mut();
+        if state.file_len == 0 {
+            return;
+        }
+        let page = page_rows(&state).max(1);
+        let total_rows = row_count(state.file_len);
+        let max_top = total_rows.saturating_sub(page);
+        if direction < 0.0 {
+            state.top_row = state.top_row.saturating_sub(page);
+        } else if direction > 0.0 {
+            state.top_row = state.top_row.saturating_add(page).min(max_top);
+        } else {
+            return;
+        }
+        if let Some(adj) = &state.adjustment {
+            adj.set_value(state.top_row as f64);
+        }
+        drop(state);
+        grid.widget.queue_draw();
+    }
 }
 
 fn human_size(bytes: u64) -> String {
@@ -1198,6 +1225,43 @@ pub fn build_main_window_with_path(
     });
 
     connect_scroll_adjustment(&app_state, &adjustment, &grid);
+
+    let scroll_controller =
+        gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    let state_for_scroll = app_state.clone();
+    let grid_for_scroll = grid.clone();
+    scroll_controller.connect_scroll(move |_, _dx, dy| {
+        if dy == 0.0 {
+            return glib::Propagation::Proceed;
+        }
+        state_for_scroll.scroll_pages(dy, &grid_for_scroll);
+        glib::Propagation::Stop
+    });
+    grid.widget.add_controller(scroll_controller);
+
+    let state_for_resize = app_state.clone();
+    let grid_for_resize = grid.clone();
+    grid.widget.connect_notify_local(Some("height"), move |widget, _| {
+        let height = widget.height();
+        if height <= 0 {
+            return;
+        }
+        let rows = visible_rows_from_height(height);
+        let Ok(mut state) = state_for_resize.inner.try_borrow_mut() else {
+            return;
+        };
+        if state.visible_rows == rows {
+            return;
+        }
+        state.visible_rows = rows;
+        let total_rows = row_count(state.file_len).max(1) as f64;
+        if let Some(adj) = &state.adjustment {
+            let page = rows as f64;
+            adj.configure(adj.value(), 0.0, total_rows, 1.0, page, page);
+        }
+        drop(state);
+        grid_for_resize.widget.queue_draw();
+    });
 
     let state_for_save = app_state.clone();
     let grid_for_save = grid.clone();
@@ -2828,8 +2892,13 @@ mod ui_regressions {
         let grid = HexGrid::new(state.clone());
         let adjustment = gtk::Adjustment::new(0.0, 0.0, 1.0, 1.0, 16.0, 1.0);
         connect_scroll_adjustment(&state, &adjustment, &grid);
-        state.inner.borrow_mut().adjustment = Some(adjustment.clone());
+        {
+            let mut st = state.inner.borrow_mut();
+            st.adjustment = Some(adjustment.clone());
+            st.visible_rows = 1; // simulate a 1-row viewport so goto must scroll
+        }
         state.open_path(path.clone(), &grid).unwrap();
+        state.inner.borrow_mut().visible_rows = 1; // open_path keeps visible_rows; be explicit
 
         // 0. View mode blocks edits (feature: edit/view mode lock).
         state.inner.borrow_mut().edit_mode = false;
@@ -2872,6 +2941,31 @@ mod ui_regressions {
         // 3. A real scrollbar drag (no borrow held) must still update `top_row`.
         adjustment.set_value(3.0);
         assert_eq!(state.inner.borrow().top_row, 3);
+
+        // 3b. Mouse/page scroll moves by a viewport page, not by a single row.
+        {
+            let mut st = state.inner.borrow_mut();
+            st.visible_rows = 2;
+            st.top_row = 0;
+        }
+        state.scroll_pages(1.0, &grid); // down
+        assert_eq!(
+            state.inner.borrow().top_row,
+            2,
+            "wheel down should move one page (2 rows)"
+        );
+        state.scroll_pages(1.0, &grid); // down again, clamped
+        assert_eq!(
+            state.inner.borrow().top_row,
+            2,
+            "wheel down should clamp at end"
+        );
+        state.scroll_pages(-1.0, &grid); // up
+        assert_eq!(
+            state.inner.borrow().top_row,
+            0,
+            "wheel up should move one page back"
+        );
 
         // 4. The blue selection band must land on the row that holds the glyphs,
         //    not one row above it. Render the widget offscreen and look for the
