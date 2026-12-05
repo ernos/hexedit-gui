@@ -514,6 +514,8 @@ pub fn parse_plugin_manifest(path: &Path) -> Result<PluginManifest, String> {
     capabilities.sort();
     capabilities.dedup();
     let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    let dir = dir.canonicalize().unwrap_or(dir);
+    let manifest_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     Ok(PluginManifest {
         id,
         name,
@@ -523,7 +525,7 @@ pub fn parse_plugin_manifest(path: &Path) -> Result<PluginManifest, String> {
         args,
         capabilities,
         dir,
-        manifest_path: path.to_path_buf(),
+        manifest_path,
     })
 }
 
