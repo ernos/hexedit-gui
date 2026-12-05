@@ -1287,6 +1287,26 @@ mod search_parser_tests {
     }
 }
 
+#[cfg(test)]
+mod render_geometry_tests {
+    use super::*;
+
+    // Headless guard for the highlight coordinate space: glyphs are laid out
+    // with their top at `row_top`, so the highlight band must stay inside
+    // [row_top, row_top + ROW_HEIGHT] instead of drifting one line up.
+    #[test]
+    fn highlight_band_stays_inside_the_row_it_marks() {
+        let row_top = TOP_PAD + ROW_HEIGHT * 2.0;
+        let (band_top, band_height) = row_highlight_band(row_top);
+        assert!(band_top >= row_top, "band starts above its row");
+        assert!(
+            band_top + band_height <= row_top + ROW_HEIGHT,
+            "band spills into the next row"
+        );
+        assert!(band_height >= ROW_HEIGHT / 2.0, "band too small to see");
+    }
+}
+
 #[derive(Clone)]
 struct HexGrid {
     widget: HexGridWidget,
@@ -1421,6 +1441,14 @@ fn handle_click(app: &AppState, widget: &HexGridWidget, x: f32, y: f32) {
     widget.queue_draw();
 }
 
+/// Vertical band of the row whose glyph layout is drawn with its top at
+/// `row_top`. The glyphs and the highlight must share one coordinate space:
+/// layout origins are top-left, so the band starts at the row top (with a
+/// one-pixel inset) instead of one line above it.
+fn row_highlight_band(row_top: f32) -> (f32, f32) {
+    (row_top + 1.0, ROW_HEIGHT - 2.0)
+}
+
 fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &AppState) {
     let state = app.inner.borrow();
     let width = widget.width().max(1) as f32;
@@ -1472,11 +1500,12 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
         if let Some(found) = state.highlighter {
             if found / BYTES_PER_ROW as u64 == row {
                 let col = (found % BYTES_PER_ROW as u64) as f32;
+                let (band_top, band_height) = row_highlight_band(y);
                 let rect = gtk::graphene::Rect::new(
                     x_hex + col * HEX_CELL_WIDTH,
-                    y - ROW_HEIGHT + 3.0,
+                    band_top,
                     HEX_CELL_WIDTH,
-                    ROW_HEIGHT,
+                    band_height,
                 );
                 snapshot.append_color(&search_bg, &rect);
             }
@@ -1489,11 +1518,12 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
             } else {
                 HEX_CELL_WIDTH / 2.0
             };
+            let (band_top, band_height) = row_highlight_band(y);
             let rect = gtk::graphene::Rect::new(
                 x_hex + caret_col as f32 * HEX_CELL_WIDTH + nibble_x,
-                y - ROW_HEIGHT + 3.0,
+                band_top,
                 HEX_CELL_WIDTH / 2.0,
-                ROW_HEIGHT,
+                band_height,
             );
             snapshot.append_color(&selected_bg, &rect);
         }
@@ -1691,15 +1721,16 @@ fn handle_key(
 }
 
 #[cfg(test)]
-mod edit_key_repro {
+mod ui_regressions {
     use super::*;
 
-    // Regression coverage for the two GTK re-entrancy crashes on the key path.
+    // Regression coverage for the two GTK re-entrancy crashes on the key path and
+    // for the selection highlight's vertical position.
     // Kept as a single test because GTK can only be initialized once per process
     // and libtest gives every test its own thread. Needs a display (run under
     // Xvfb in CI); skips cleanly when none is available.
     #[test]
-    fn key_paths_do_not_deadlock_or_reborrow() {
+    fn keys_and_selection_band() {
         if gtk::init().is_err() {
             eprintln!("skipping: GTK display unavailable");
             return;
@@ -1742,6 +1773,61 @@ mod edit_key_repro {
         // 3. A real scrollbar drag (no borrow held) must still update `top_row`.
         adjustment.set_value(3.0);
         assert_eq!(state.inner.borrow().top_row, 3);
+
+        // 4. The blue selection band must land on the row that holds the glyphs,
+        //    not one row above it. Render the widget offscreen and look for the
+        //    selection colour in the first hex column.
+        {
+            let mut state = state.inner.borrow_mut();
+            state.top_row = 0;
+            state.caret = 0;
+            state.nibble_high = true;
+        }
+        grid.queue_draw();
+        let window = gtk::Window::new();
+        window.set_default_size(1000, 480);
+        window.set_child(Some(&grid.widget));
+        window.present();
+        for _ in 0..20 {
+            while glib::MainContext::default().iteration(false) {}
+        }
+        let (w, h) = (grid.widget.width(), grid.widget.height());
+        assert!(w > 0 && h > 0, "grid must be allocated before snapshotting");
+        let snapshot = gtk::Snapshot::new();
+        window.snapshot_child(&grid.widget, &snapshot);
+        let node = snapshot.to_node().expect("render node");
+        let mut surface =
+            gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w, h).unwrap();
+        node.draw(&gtk::cairo::Context::new(&surface).unwrap());
+        surface.flush();
+        let (stride, width, height) = (
+            surface.stride() as usize,
+            surface.width() as usize,
+            surface.height() as usize,
+        );
+        let data = surface.data().unwrap();
+        let x0 = (LEFT_PAD + GUTTER_WIDTH) as usize;
+        let x1 = (x0 + (HEX_CELL_WIDTH / 2.0) as usize).min(width);
+        let blue_rows: Vec<usize> = (0..height)
+            .filter(|&y| {
+                (x0..x1).any(|x| {
+                    let i = y * stride + x * 4;
+                    let (r, g, b) = (data[i + 2] as i32, data[i + 1] as i32, data[i] as i32);
+                    b - r > 40 && b - g > 20
+                })
+            })
+            .collect();
+        let row_top = TOP_PAD + ROW_HEIGHT * 2.0;
+        assert!(
+            blue_rows.len() >= 10,
+            "selection band not rendered: {blue_rows:?}"
+        );
+        assert!(
+            blue_rows
+                .iter()
+                .all(|&y| y as f32 >= row_top && (y as f32) < row_top + ROW_HEIGHT),
+            "selection band must stay on the selected row: {blue_rows:?}"
+        );
 
         std::fs::remove_file(&path).ok();
     }
