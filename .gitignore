@@ -1,4 +1,5 @@
 target/
 commit-message.md
 Cargo.lock
+**/Cargo.lock
 qa/
