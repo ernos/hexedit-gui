@@ -1851,6 +1851,10 @@ pub fn build_main_window_with_path(
     title_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     title_label.set_width_chars(24);
 
+    let sidebar_toggle = gtk::ToggleButton::with_label("Sidebar");
+    sidebar_toggle.set_active(true);
+    sidebar_toggle.set_tooltip_text(Some("Show/hide inspector sidebar"));
+
     header.append(&open_button);
     header.append(&save_button);
     header.append(&undo_button);
@@ -1858,6 +1862,7 @@ pub fn build_main_window_with_path(
     header.append(&edit_mode_check);
     header.append(&title_label);
     header.append(&goto_entry);
+    header.append(&sidebar_toggle);
 
     let search_bar = GtkBox::new(Orientation::Horizontal, 8);
     search_bar.set_margin_start(10);
@@ -1885,8 +1890,11 @@ pub fn build_main_window_with_path(
     grid.widget.set_focusable(true);
 
     let scroll = ScrolledWindow::builder()
-        .hscrollbar_policy(PolicyType::Never)
+        .hscrollbar_policy(PolicyType::Automatic)
         .vscrollbar_policy(PolicyType::Never)
+        .propagate_natural_width(false)
+        .propagate_natural_height(false)
+        .min_content_width(200)
         .child(&grid.widget)
         .hexpand(true)
         .vexpand(true)
@@ -1942,10 +1950,21 @@ pub fn build_main_window_with_path(
         .min_content_width(300)
         .build();
 
+    let side_sep = Separator::new(Orientation::Vertical);
     content.append(&scroll);
     content.append(&scrollbar);
-    content.append(&Separator::new(Orientation::Vertical));
+    content.append(&side_sep);
     content.append(&side_scroll);
+
+    {
+        let side_scroll_toggle = side_scroll.clone();
+        let side_sep_toggle = side_sep.clone();
+        sidebar_toggle.connect_toggled(move |btn| {
+            let visible = btn.is_active();
+            side_scroll_toggle.set_visible(visible);
+            side_sep_toggle.set_visible(visible);
+        });
+    }
 
     let status = Label::new(Some("Ready — open a file to begin"));
     status.set_halign(Align::Start);
