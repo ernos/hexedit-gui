@@ -1,6 +1,9 @@
 [package]
 name = "hexedit-gui"
+version = "0.1.2"
 description = "GTK4 vertical slice for the HexForge hex editor"
+authors = [ "Maximilian Cornett<max@yourdev.net>" ]
+website = "https://www.yourdev.net/hexedit-gtk"
 version.workspace = true
 edition.workspace = true
 rust-version = "1.83"
