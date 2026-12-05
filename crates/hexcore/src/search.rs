@@ -366,6 +366,7 @@ impl SearchEngine {
         from: u64,
         limit: usize,
         cancel: &AtomicBool,
+        mut progress: impl FnMut(u64, u64),
     ) -> io::Result<FindAll> {
         let started = Instant::now();
         let len = src.len();
@@ -442,6 +443,7 @@ impl SearchEngine {
             carry = keep;
             offset += n as u64;
             result.progress_bytes = offset.saturating_sub(from);
+            progress(result.progress_bytes, len - from);
         }
         result.bytes_scanned = len - from;
         result.elapsed_ns = started.elapsed().as_nanos();

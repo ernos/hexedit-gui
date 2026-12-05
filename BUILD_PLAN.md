@@ -198,18 +198,22 @@ This is the **release verification matrix**, not a claim that those distro tests
 - Added `ByteEdit` transactions, one-nibble-at-a-time overwrite, undo/redo, dirty-byte tracking, and stale-edit checks. Save writes a same-directory `create_new` temporary file, fsyncs, preserves mode and atime/mtime where possible, rechecks device/inode/size/mtime/ctime, then renames and reopens. On a conflict/error, dirty overlay remains and temp is cleaned.
 - GTK has Save/Undo/Redo controls, dirty marker, high/low nibble caret/editing, Ctrl+Z/Ctrl+Y, and Save/Discard/Cancel prompts on close and before Open replaces a dirty document.
 - **Save As scope decision:** deferred to v2. In v1, Save atomically replaces only the file opened for editing; there is no Save As action. This avoids ambiguous target metadata/conflict semantics in the first editor release. Copy/paste remains unimplemented.
-- Core tests cover source unchanged before save, overlay reads, undo/redo, byte reversion, successful save, external modification refusal, temp cleanup, mode preservation, directory rejection, and injected write/fsync/timestamp/pre-rename/rename failures. Current workspace: 20 tests pass; strict Clippy passes.
-- Opt-in `hexforge --self-test-m3 FILE` under Xvfb exercises a nibble-style edit, overlay readback, undo, redo, save, and final file-byte verification. Test run passed (`abcdef…` → `Abcdef…`). This is programmatic UI/core integration, not real keyboard/mouse automation.
+- Core tests cover source unchanged before save, overlay reads, undo/redo, byte reversion, successful save, external modification refusal, temp cleanup, mode preservation, directory rejection, and injected CreateTemp/write/fsync/timestamp/pre-rename/rename failures. Failure tests assert original bytes remain unchanged, dirty state survives, and temporary files are removed. Latest workspace has 20 core tests passing; strict Clippy was last run before adding the new fault test and will be rerun.
+- Open/Close dirty prompts compile with Save/Discard/Cancel. **Save As scope decision:** deferred to v2; v1 Save overwrites only the file opened for editing. Open prompt saves/discards before chooser; Cancel leaves the document intact.
+- Opt-in `hexforge --self-test-m3 FILE` under Xvfb exercises nibble-style edit, overlay readback, undo, redo, save, and final file-byte verification; passed (`abcdef…` → `Abcdef…`). This is programmatic UI/core integration, not real keyboard/mouse/dialog automation.
 - Save uses a same-directory temporary file, fsync, metadata check and rename. **Not crash-safe journaling**; power-loss and filesystem semantics vary. Ownership/ACL/xattrs are not preserved beyond mode and best-effort atime/mtime. Symlinks are rejected by `symlink_metadata` as non-regular files.
 
-**Gate status:** core save failure and conflict tests pass; Open/Close prompts compile and the edit/save workflow self-test passes. M3 remains in progress pending automated native input/dialog response testing, save-failure runs on supported filesystems, keyboard/mouse matrix, and one real desktop Wayland/X11 test. The environment lacks `xdotool`, AT-SPI launcher and an actual desktop compositor, so those checks are not claimed.
+**Gate status:** core injected failure/conflict tests and the edit/save self-test pass. M3 remains in progress pending actual Save/Discard/Cancel prompt automation, native keyboard/mouse matrix, saves on supported distro filesystems, and one real Wayland/X11 desktop test. The environment lacks `xdotool`, AT-SPI launcher and an actual compositor, so those checks are not claimed.
 
-### M4 — Search and analysis UX (3–5 days)
+### M4 — Search and analysis UX (in progress)
 
-- Previous/next, wrap option, match count/progress, search history, ASCII/hex parser, cancellation.
-- Byte inspector and bookmarks; preferences and shortcuts.
+- Implemented a tested search parser: hex byte tokens (e.g. `48 65`), `??`/`**` wildcard bytes, and `ascii:`/`ASCII:` text. Invalid tokens, odd hex digits and empty ASCII are rejected with messages.
+- Implemented Previous/Next with direction and optional wrap; Count (bounded to 4096 shown offsets) with per-chunk progress; Cancel (sets the shared atomic and drops stale results via a generation guard); and a search-history `ComboBoxText` capped at 20 entries.
+- Search runs on a worker; progress and results are delivered to the GTK main loop over a channel. Literal-byte Count uses the SIMD streaming `count_all_document`; wildcard/ASCII Count uses a bounded chunked matcher. The UI stays responsive during scans.
+- GTK target has 3 new unit tests (parser, wildcard matching, forward/backward/wrap offsets) plus 20 core tests; all pass, and strict Clippy passes. Xvfb fixture smoke test stays live; Mesa DRI3 warning persists.
+- **Remaining in M4:** byte inspector, bookmarks, shortcuts/preferences, and result-list navigation between the bounded match offsets. Native keyboard/mouse and real-desktop validation are still open, as for M2/M3.
 
-**Gate:** UI remains responsive during full scan on 256 MiB; exact offsets and wrap semantics documented.
+**Gate:** UI responsive during 256 MiB scan is not yet benchmarked; exact offset/wrap semantics are documented in code and covered by unit tests but not yet exercised end-to-end through the running GUI.
 
 ### M5 — Plugin host and example (v2, after v1)
 

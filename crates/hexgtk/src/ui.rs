@@ -22,6 +22,25 @@ const HEX_CELL_WIDTH: f32 = 25.0;
 const ASCII_CELL_WIDTH: f32 = 10.0;
 const LEFT_PAD: f32 = 12.0;
 const TOP_PAD: f32 = 8.0;
+const SEARCH_RESULT_CAP: usize = 4096;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum SearchPattern {
+    Bytes(Vec<Option<u8>>),
+    Ascii(Vec<u8>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SearchDirection {
+    Forward,
+    Backward,
+}
+
+enum SearchCompletion {
+    Found { offset: u64, wrapped: bool },
+    NotFound,
+    Count(hexcore::FindAll),
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -42,6 +61,13 @@ struct DocumentState {
     save_button: Option<Button>,
     undo_button: Option<Button>,
     redo_button: Option<Button>,
+    cancel_button: Option<Button>,
+    wrap_check: Option<gtk::CheckButton>,
+    search_entry: Option<Entry>,
+    history_combo: Option<gtk::ComboBoxText>,
+    search_history: Vec<String>,
+    search_results: Vec<u64>,
+    search_result_index: usize,
     worker_generation: u64,
     cancel: Option<Arc<AtomicBool>>,
 }
@@ -63,6 +89,13 @@ impl AppState {
                 save_button: None,
                 undo_button: None,
                 redo_button: None,
+                cancel_button: None,
+                wrap_check: None,
+                search_entry: None,
+                history_combo: None,
+                search_history: Vec::new(),
+                search_results: Vec::new(),
+                search_result_index: 0,
                 worker_generation: 0,
                 cancel: None,
             })),
@@ -250,11 +283,33 @@ impl AppState {
         grid.queue_draw();
     }
 
-    fn find_next(&self, pattern: Vec<u8>, grid: &HexGrid) {
-        if pattern.is_empty() {
+    fn cancel_search(&self) {
+        let mut state = self.inner.borrow_mut();
+        if let Some(cancel) = state.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+            if let Some(button) = &state.cancel_button {
+                button.set_sensitive(false);
+            }
+            set_status(&state, "Cancellation requested…");
+        }
+    }
+
+    fn search(
+        &self,
+        pattern: SearchPattern,
+        grid: &HexGrid,
+        direction: SearchDirection,
+        wrap: bool,
+        count_all: bool,
+    ) {
+        let needle_len = match &pattern {
+            SearchPattern::Bytes(bytes) => bytes.len(),
+            SearchPattern::Ascii(bytes) => bytes.len(),
+        };
+        if needle_len == 0 {
             return;
         }
-        let (document, from, generation, cancel) = {
+        let (document, caret, generation, cancel) = {
             let mut state = self.inner.borrow_mut();
             let Some(document) = state.document.clone() else {
                 set_status(&state, "Open a file before searching");
@@ -266,64 +321,442 @@ impl AppState {
             let cancel = Arc::new(AtomicBool::new(false));
             state.cancel = Some(cancel.clone());
             state.worker_generation = state.worker_generation.wrapping_add(1);
-            (
-                document,
-                state.caret.saturating_add(1),
-                state.worker_generation,
-                cancel,
-            )
+            if let Some(button) = &state.cancel_button {
+                button.set_sensitive(true);
+            }
+            let total = state.file_len;
+            set_status(&state, &format!("Searching 0 / {total} bytes…"));
+            (document, state.caret, state.worker_generation, cancel)
         };
         let weak_state = Rc::downgrade(&self.inner);
         let widget = grid.widget.clone();
-        let (sender, receiver) = std::sync::mpsc::channel::<Result<Option<u64>, String>>();
-        glib::timeout_add_local(std::time::Duration::from_millis(8), move || match receiver
+        let (sender, receiver) = std::sync::mpsc::channel::<SearchProgress>();
+        let receiver_cancel = cancel.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(40), move || match receiver
             .try_recv()
         {
-            Ok(result) => {
-                let Some(inner) = weak_state.upgrade() else {
-                    return glib::ControlFlow::Break;
-                };
-                let handle = AppState { inner };
-                let mut state = handle.inner.borrow_mut();
-                if generation != state.worker_generation {
-                    return glib::ControlFlow::Break;
-                }
-                match result {
-                    Ok(Some(offset)) => {
-                        state.caret = offset;
-                        state.highlighter = Some(offset);
-                        let row = offset / BYTES_PER_ROW as u64;
-                        let visible = page_rows(&state);
-                        if row < state.top_row {
-                            state.top_row = row;
-                        } else if row >= state.top_row.saturating_add(visible) {
-                            state.top_row = row.saturating_sub(visible.saturating_sub(1));
-                        }
-                        if let Some(adj) = &state.adjustment {
-                            adj.set_value(state.top_row as f64);
-                        }
-                        set_status(&state, &format!("Found at 0x{offset:X} ({offset})"));
+            Ok(SearchProgress::Progress(done, total)) => {
+                if let Some(inner) = weak_state.upgrade() {
+                    let state = inner.borrow();
+                    if let Some(status) = &state.status {
+                        status.set_text(&format!("Searching {done} / {total} bytes…"));
                     }
-                    Ok(None) => set_status(&state, "No match after caret"),
-                    Err(error) => set_status(&state, &format!("Search failed: {error}")),
+                    glib::ControlFlow::Continue
+                } else {
+                    glib::ControlFlow::Break
                 }
-                drop(state);
-                widget.queue_draw();
+            }
+            Ok(SearchProgress::Finished(result)) => {
+                if let Some(inner) = weak_state.upgrade() {
+                    let handle = AppState { inner };
+                    let mut state = handle.inner.borrow_mut();
+                    if generation != state.worker_generation {
+                        return glib::ControlFlow::Break;
+                    }
+                    if let Some(button) = &state.cancel_button {
+                        button.set_sensitive(false);
+                    }
+                    state.cancel = None;
+                    match result {
+                        Ok(SearchCompletion::Found { offset, wrapped }) => {
+                            state.caret = offset;
+                            state.nibble_high = true;
+                            state.highlighter = Some(offset);
+                            reveal_offset(&mut state, offset);
+                            set_status(
+                                &state,
+                                &format!(
+                                    "Found 0x{:X}{}",
+                                    offset,
+                                    if wrapped { " (wrapped)" } else { "" }
+                                ),
+                            );
+                        }
+                        Ok(SearchCompletion::NotFound) => set_status(&state, "No match"),
+                        Ok(SearchCompletion::Count(result)) => {
+                            let suffix = if result.truncated {
+                                format!(" (first {} shown)", result.hits.len())
+                            } else {
+                                String::new()
+                            };
+                            set_status(&state, &format!("{} matches{}", result.count, suffix));
+                            state.search_results = result.hits.clone();
+                            state.search_result_index = 0;
+                            state.highlighter = result.hits.first().copied();
+                            if let Some(offset) = result.hits.first().copied() {
+                                reveal_offset(&mut state, offset);
+                            }
+                        }
+                        Err(error) if error.contains("cancelled") => {
+                            set_status(&state, "Search cancelled")
+                        }
+                        Err(error) => set_status(&state, &format!("Search error: {error}")),
+                    }
+                    drop(state);
+                    widget.queue_draw();
+                }
                 glib::ControlFlow::Break
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
-            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if receiver_cancel.load(Ordering::Relaxed) {
+                    if let Some(inner) = weak_state.upgrade() {
+                        let state = inner.borrow();
+                        set_status(&state, "Cancelling search…");
+                    }
+                }
+                glib::ControlFlow::Continue
+            }
         });
+        let progress_sender = sender.clone();
         thread::spawn(move || {
-            let engine = SearchEngine::with_threads(2);
-            let result = match document.lock() {
-                Ok(document) => engine
-                    .find_first_source(&*document, &pattern, from, &cancel)
-                    .map_err(|e| e.to_string()),
-                Err(_) => Err("Document lock poisoned".to_string()),
-            };
-            let _ = sender.send(result);
+            let result = run_search(
+                SearchRequest {
+                    document,
+                    pattern,
+                    caret,
+                    direction,
+                    wrap,
+                    count_all,
+                },
+                cancel,
+                progress_sender,
+            );
+            let _ = sender.send(SearchProgress::Finished(result));
         });
+    }
+
+    fn count_matches(&self, pattern: SearchPattern, query: &str, grid: &HexGrid) {
+        self.remember_search(query);
+        self.search(pattern, grid, SearchDirection::Forward, false, true);
+    }
+
+    fn remember_search(&self, query: &str) {
+        let mut state = self.inner.borrow_mut();
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        state.search_history.retain(|entry| entry != &q);
+        state.search_history.insert(0, q);
+        state.search_history.truncate(20);
+        if let Some(combo) = &state.history_combo {
+            combo.remove_all();
+            for entry in &state.search_history {
+                combo.append_text(entry);
+            }
+            combo.set_active(Some(0));
+        }
+    }
+}
+
+enum SearchProgress {
+    Progress(u64, u64),
+    Finished(Result<SearchCompletion, String>),
+}
+
+fn reveal_offset(state: &mut DocumentState, offset: u64) {
+    state.caret = offset.min(state.file_len.saturating_sub(1));
+    let row = state.caret / BYTES_PER_ROW as u64;
+    let visible = page_rows(state);
+    if row < state.top_row {
+        state.top_row = row;
+    } else if row >= state.top_row.saturating_add(visible) {
+        state.top_row = row.saturating_sub(visible.saturating_sub(1));
+    }
+    if let Some(adjustment) = &state.adjustment {
+        adjustment.set_value(state.top_row as f64);
+    }
+}
+
+fn pattern_matches(data: &[u8], at: usize, pattern: &SearchPattern) -> bool {
+    match pattern {
+        SearchPattern::Ascii(bytes) => data
+            .get(at..at.saturating_add(bytes.len()))
+            .is_some_and(|slice| slice == bytes),
+        SearchPattern::Bytes(bytes) => {
+            data.get(at..at.saturating_add(bytes.len()))
+                .is_some_and(|slice| {
+                    bytes
+                        .iter()
+                        .zip(slice)
+                        .all(|(expected, actual)| expected.is_none_or(|b| b == *actual))
+                })
+        }
+    }
+}
+
+fn scan_pattern(
+    document: &dyn ByteSource,
+    pattern: &SearchPattern,
+    from: u64,
+    to: u64,
+    direction: SearchDirection,
+    cancel: &AtomicBool,
+    progress: &std::sync::mpsc::Sender<SearchProgress>,
+) -> Result<Option<u64>, String> {
+    let len = document.len();
+    if pattern.is_empty() || from >= to || to > len {
+        return Ok(None);
+    }
+    let needle_len = pattern.len() as u64;
+    if to.saturating_sub(from) < needle_len {
+        return Ok(None);
+    }
+    const CHUNK: u64 = 1024 * 1024;
+    match direction {
+        SearchDirection::Forward => {
+            let mut start = from;
+            while start + needle_len <= to {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("cancelled".into());
+                }
+                let end = (start + CHUNK + needle_len - 1).min(to);
+                let mut bytes = vec![0u8; (end - start) as usize];
+                let n = document
+                    .read_at(start, &mut bytes)
+                    .map_err(|e| e.to_string())?;
+                bytes.truncate(n);
+                if bytes.len() < needle_len as usize {
+                    return Ok(None);
+                }
+                let last_start = bytes.len() - needle_len as usize;
+                for i in 0..=last_start {
+                    if pattern_matches(&bytes, i, pattern) {
+                        return Ok(Some(start + i as u64));
+                    }
+                }
+                let advance = (end - start).saturating_sub(needle_len - 1).max(1);
+                start += advance;
+                let _ = progress.send(SearchProgress::Progress(
+                    start.saturating_sub(from).min(to - from),
+                    to - from,
+                ));
+            }
+        }
+        SearchDirection::Backward => {
+            let mut end = to;
+            while end > from + needle_len - 1 {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("cancelled".into());
+                }
+                let start = end.saturating_sub(CHUNK + needle_len - 1).max(from);
+                let mut bytes = vec![0u8; (end - start) as usize];
+                let n = document
+                    .read_at(start, &mut bytes)
+                    .map_err(|e| e.to_string())?;
+                bytes.truncate(n);
+                if bytes.len() >= needle_len as usize {
+                    let mut i = (bytes.len() - needle_len as usize) as isize;
+                    while i >= 0 {
+                        if pattern_matches(&bytes, i as usize, pattern) {
+                            return Ok(Some(start + i as u64));
+                        }
+                        i -= 1;
+                    }
+                }
+                let advance = end
+                    .saturating_sub(start)
+                    .saturating_sub(needle_len - 1)
+                    .max(1);
+                end -= advance;
+                let _ = progress.send(SearchProgress::Progress(
+                    to.saturating_sub(end).min(to - from),
+                    to - from,
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+fn locate_pattern_in_bytes(
+    data: &[u8],
+    pattern: &SearchPattern,
+    caret: usize,
+    direction: SearchDirection,
+    wrap: bool,
+) -> Option<(usize, bool)> {
+    match direction {
+        SearchDirection::Forward => {
+            let start = caret.saturating_add(1);
+            if start <= data.len() {
+                if let Some(offset) =
+                    (start..data.len()).find(|&at| pattern_matches(data, at, pattern))
+                {
+                    return Some((offset, false));
+                }
+            }
+            if wrap {
+                (0..=caret.min(data.len()))
+                    .find(|&at| pattern_matches(data, at, pattern))
+                    .map(|at| (at, true))
+            } else {
+                None
+            }
+        }
+        SearchDirection::Backward => {
+            let start = caret.min(data.len());
+            if start > 0 {
+                if let Some(offset) = (0..start)
+                    .rev()
+                    .find(|&at| pattern_matches(data, at, pattern))
+                {
+                    return Some((offset, false));
+                }
+            }
+            if wrap {
+                (start..data.len())
+                    .rev()
+                    .find(|&at| pattern_matches(data, at, pattern))
+                    .map(|at| (at, true))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+struct SearchRequest {
+    document: Arc<std::sync::Mutex<EditableDocument>>,
+    pattern: SearchPattern,
+    caret: u64,
+    direction: SearchDirection,
+    wrap: bool,
+    count_all: bool,
+}
+
+fn run_search(
+    request: SearchRequest,
+    cancel: Arc<AtomicBool>,
+    progress: std::sync::mpsc::Sender<SearchProgress>,
+) -> Result<SearchCompletion, String> {
+    let SearchRequest {
+        document,
+        pattern,
+        caret,
+        direction,
+        wrap,
+        count_all,
+    } = request;
+    let document = document
+        .lock()
+        .map_err(|_| "document lock poisoned".to_string())?;
+    let len = document.len();
+    if len == 0 {
+        return Ok(SearchCompletion::NotFound);
+    }
+    if count_all
+        && matches!(pattern, SearchPattern::Bytes(ref parts) if parts.iter().all(Option::is_some))
+    {
+        if let SearchPattern::Bytes(parts) = &pattern {
+            let literal: Vec<u8> = parts.iter().map(|b| b.unwrap()).collect();
+            let progress_sender = progress.clone();
+            let result = SearchEngine::with_threads(2)
+                .count_all_document(
+                    &*document,
+                    &literal,
+                    0,
+                    SEARCH_RESULT_CAP,
+                    &cancel,
+                    move |done, total| {
+                        let _ = progress_sender.send(SearchProgress::Progress(done, total));
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            return Ok(SearchCompletion::Count(result));
+        }
+    }
+    if count_all {
+        let mut result = hexcore::FindAll {
+            hits: Vec::new(),
+            count: 0,
+            truncated: false,
+            bytes_scanned: 0,
+            elapsed_ns: 0,
+            progress_bytes: 0,
+            cancelled: false,
+        };
+        let mut offset = 0u64;
+        while offset < len {
+            if cancel.load(Ordering::Relaxed) {
+                result.cancelled = true;
+                break;
+            }
+            let end = (offset + 1024 * 1024).min(len);
+            let mut bytes = vec![0u8; (end - offset) as usize];
+            let n = document
+                .read_at(offset, &mut bytes)
+                .map_err(|e| e.to_string())?;
+            bytes.truncate(n);
+            for i in 0..bytes.len() {
+                if pattern_matches(&bytes, i, &pattern) {
+                    result.count += 1;
+                    if result.hits.len() < SEARCH_RESULT_CAP {
+                        result.hits.push(offset + i as u64);
+                    } else {
+                        result.truncated = true;
+                    }
+                }
+            }
+            offset = end;
+            result.progress_bytes = offset;
+            let _ = progress.send(SearchProgress::Progress(offset, len));
+        }
+        result.bytes_scanned = result.progress_bytes;
+        return Ok(SearchCompletion::Count(result));
+    }
+    let start = match direction {
+        SearchDirection::Forward => caret.saturating_add(1),
+        SearchDirection::Backward => caret.min(len),
+    };
+    let end = match direction {
+        SearchDirection::Forward => len,
+        SearchDirection::Backward => caret.min(len),
+    };
+    if let Some(offset) = scan_pattern(
+        &*document, &pattern, start, end, direction, &cancel, &progress,
+    )? {
+        return Ok(SearchCompletion::Found {
+            offset,
+            wrapped: false,
+        });
+    }
+    if wrap && !cancel.load(Ordering::Relaxed) {
+        let (wrap_from, wrap_to, wrap_dir) = match direction {
+            SearchDirection::Forward => (0, caret.min(len), SearchDirection::Forward),
+            SearchDirection::Backward => (
+                caret.saturating_add(1).min(len),
+                len,
+                SearchDirection::Backward,
+            ),
+        };
+        if let Some(offset) = scan_pattern(
+            &*document, &pattern, wrap_from, wrap_to, wrap_dir, &cancel, &progress,
+        )? {
+            return Ok(SearchCompletion::Found {
+                offset,
+                wrapped: true,
+            });
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        Err("cancelled".into())
+    } else {
+        Ok(SearchCompletion::NotFound)
+    }
+}
+
+impl SearchPattern {
+    fn len(&self) -> usize {
+        match self {
+            Self::Bytes(b) => b.len(),
+            Self::Ascii(b) => b.len(),
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -385,7 +818,14 @@ pub fn build_main_window_with_path(
         .placeholder_text("Find hex bytes: 48 65 78")
         .hexpand(true)
         .build();
-    let find_button = Button::with_label("Find next");
+    let find_button = Button::with_label("Next");
+    let previous_button = Button::with_label("Prev");
+    let count_button = Button::with_label("Count");
+    let cancel_button = Button::with_label("Cancel");
+    cancel_button.set_sensitive(false);
+    let wrap_check = gtk::CheckButton::with_label("Wrap");
+    let history_combo = gtk::ComboBoxText::with_entry();
+    history_combo.set_hexpand(true);
     let title_label = Label::new(Some("No file open"));
     title_label.set_halign(Align::Start);
     title_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
@@ -397,8 +837,13 @@ pub fn build_main_window_with_path(
     header.append(&redo_button);
     header.append(&title_label);
     header.append(&goto_entry);
+    header.append(&history_combo);
     header.append(&search_entry);
+    header.append(&previous_button);
     header.append(&find_button);
+    header.append(&count_button);
+    header.append(&wrap_check);
+    header.append(&cancel_button);
 
     let content = GtkBox::new(Orientation::Horizontal, 0);
     let scrollbar = gtk::Scrollbar::new(Orientation::Vertical, None::<&gtk::Adjustment>);
@@ -442,6 +887,10 @@ pub fn build_main_window_with_path(
         state.save_button = Some(save_button.clone());
         state.undo_button = Some(undo_button.clone());
         state.redo_button = Some(redo_button.clone());
+        state.cancel_button = Some(cancel_button.clone());
+        state.wrap_check = Some(wrap_check.clone());
+        state.search_entry = Some(search_entry.clone());
+        state.history_combo = Some(history_combo.clone());
     }
 
     let state_for_scroll = app_state.clone();
@@ -597,32 +1046,87 @@ pub fn build_main_window_with_path(
     let grid_for_search = grid.clone();
     let state_for_search = app_state.clone();
     let entry_for_search = search_entry.clone();
-    let start_search = move || match parse_hex_pattern(&entry_for_search.text()) {
-        Ok(pattern) if !pattern.is_empty() => state_for_search.find_next(pattern, &grid_for_search),
-        Ok(_) => {
-            let state = state_for_search.inner.borrow();
-            set_status(&state, "Enter at least one byte to search");
-        }
-        Err(error) => {
-            let state = state_for_search.inner.borrow();
-            set_status(&state, &error);
+    let wrap_for_search = wrap_check.clone();
+    let run_query = move |direction: SearchDirection| {
+        let entry = entry_for_search.clone();
+        let grid = grid_for_search.clone();
+        let state = state_for_search.clone();
+        let wrap = wrap_for_search.is_active();
+        let query = entry.text();
+        match parse_search_pattern(&query) {
+            Ok(pattern) if !pattern.is_empty() => {
+                state.search(pattern, &grid, direction, wrap, false);
+                state.remember_search(&query);
+            }
+            Ok(_) => {
+                let inner = state.inner.borrow();
+                set_status(&inner, "Enter at least one byte to search");
+            }
+            Err(error) => {
+                let inner = state.inner.borrow();
+                set_status(&inner, &error);
+            }
         }
     };
-    find_button.connect_clicked(move |_| start_search());
+    let run_next = run_query.clone();
+    find_button.connect_clicked(move |_| run_next(SearchDirection::Forward));
+    let run_prev = run_query.clone();
+    previous_button.connect_clicked(move |_| run_prev(SearchDirection::Backward));
+
+    let grid_for_count = grid.clone();
+    let state_for_count = app_state.clone();
+    let entry_for_count = search_entry.clone();
+    count_button.connect_clicked(move |_| {
+        let query = entry_for_count.text();
+        match parse_search_pattern(&query) {
+            Ok(pattern) if !pattern.is_empty() => {
+                state_for_count.count_matches(pattern, &query, &grid_for_count)
+            }
+            Ok(_) => {
+                let state = state_for_count.inner.borrow();
+                set_status(&state, "Enter at least one byte to search");
+            }
+            Err(error) => {
+                let state = state_for_count.inner.borrow();
+                set_status(&state, &error);
+            }
+        }
+    });
+
+    let state_for_cancel = app_state.clone();
+    cancel_button.connect_clicked(move |_| state_for_cancel.cancel_search());
+
+    let entry_for_history = search_entry.clone();
+    history_combo.connect_changed(move |combo| {
+        if let Some(text) = combo.active_text() {
+            entry_for_history.set_text(&text);
+        }
+    });
 
     let grid_for_activate = grid.clone();
     let state_for_activate = app_state.clone();
-    search_entry.connect_activate(move |entry| match parse_hex_pattern(&entry.text()) {
-        Ok(pattern) if !pattern.is_empty() => {
-            state_for_activate.find_next(pattern, &grid_for_activate)
-        }
-        Ok(_) => {
-            let state = state_for_activate.inner.borrow();
-            set_status(&state, "Enter at least one byte to search");
-        }
-        Err(error) => {
-            let state = state_for_activate.inner.borrow();
-            set_status(&state, &error);
+    search_entry.connect_activate(move |entry| {
+        let query = entry.text();
+        let wrap = wrap_check.is_active();
+        match parse_search_pattern(&query) {
+            Ok(pattern) if !pattern.is_empty() => {
+                state_for_activate.search(
+                    pattern,
+                    &grid_for_activate,
+                    SearchDirection::Forward,
+                    wrap,
+                    false,
+                );
+                state_for_activate.remember_search(&query);
+            }
+            Ok(_) => {
+                let state = state_for_activate.inner.borrow();
+                set_status(&state, "Enter at least one byte to search");
+            }
+            Err(error) => {
+                let state = state_for_activate.inner.borrow();
+                set_status(&state, &error);
+            }
         }
     });
 
@@ -659,26 +1163,114 @@ fn show_open_chooser(window: &ApplicationWindow, state: AppState, grid: HexGrid)
     chooser.show();
 }
 
-fn parse_hex_pattern(text: &str) -> Result<Vec<u8>, String> {
-    let compact: String = text
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '_')
+#[cfg(test)]
+mod m4_search_tests {
+    use super::*;
+
+    #[test]
+    fn forward_backward_wrap_and_wildcard_offsets() {
+        let data = b"AB--AB--AC";
+        let pattern = SearchPattern::Bytes(vec![Some(b'A'), Some(b'B')]);
+        assert_eq!(
+            locate_pattern_in_bytes(data, &pattern, 0, SearchDirection::Forward, false),
+            Some((4, false))
+        );
+        assert_eq!(
+            locate_pattern_in_bytes(data, &pattern, 5, SearchDirection::Backward, false),
+            Some((4, false))
+        );
+        assert_eq!(
+            locate_pattern_in_bytes(data, &pattern, 8, SearchDirection::Forward, true),
+            Some((0, true))
+        );
+        let wildcard = SearchPattern::Bytes(vec![Some(b'A'), None]);
+        assert_eq!(
+            locate_pattern_in_bytes(data, &wildcard, 7, SearchDirection::Forward, false),
+            Some((8, false))
+        );
+    }
+}
+
+fn parse_search_pattern(text: &str) -> Result<SearchPattern, String> {
+    let text = text.trim();
+    if let Some(ascii) = text
+        .strip_prefix("ascii:")
+        .or_else(|| text.strip_prefix("ASCII:"))
+    {
+        if ascii.is_empty() {
+            return Err("ASCII search text cannot be empty".into());
+        }
+        return Ok(SearchPattern::Ascii(ascii.as_bytes().to_vec()));
+    }
+    let tokens: Vec<_> = text
+        .split(|c: char| c.is_whitespace() || c == '_')
+        .filter(|token| !token.is_empty())
         .collect();
-    if compact.is_empty() {
-        return Ok(Vec::new());
+    if tokens.is_empty() {
+        return Err("Enter bytes like 48 65, or use ascii:text".into());
     }
-    if compact.len() % 2 != 0 {
-        return Err("Hex patterns need pairs of digits".into());
+    let mut bytes = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        if token == "??" || token == "**" {
+            bytes.push(None);
+        } else if token.len() == 2 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bytes.push(Some(
+                u8::from_str_radix(token, 16).map_err(|_| "Invalid hex byte".to_string())?,
+            ));
+        } else {
+            return Err(format!(
+                "Invalid byte token '{token}'; use two hex digits or ??"
+            ));
+        }
     }
-    if !compact.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("Pattern contains a non-hex digit".into());
+    Ok(SearchPattern::Bytes(bytes))
+}
+
+#[cfg(test)]
+fn matches_at(hay: &[u8], at: usize, pattern: &[Option<u8>]) -> bool {
+    at.checked_add(pattern.len())
+        .is_some_and(|end| end <= hay.len())
+        && pattern
+            .iter()
+            .enumerate()
+            .all(|(i, byte)| byte.is_none_or(|b| hay[at + i] == b))
+}
+
+#[cfg(test)]
+mod search_parser_tests {
+    use super::*;
+
+    #[test]
+    fn parses_hex_wildcards_and_ascii() {
+        assert_eq!(
+            parse_search_pattern("48 65 ??_6C"),
+            Ok(SearchPattern::Bytes(vec![
+                Some(0x48),
+                Some(0x65),
+                None,
+                Some(0x6c)
+            ]))
+        );
+        assert_eq!(
+            parse_search_pattern("ascii:Hello"),
+            Ok(SearchPattern::Ascii(b"Hello".to_vec()))
+        );
+        assert!(parse_search_pattern("4").is_err());
+        assert!(parse_search_pattern("gg").is_err());
+        assert!(parse_search_pattern("ascii:").is_err());
     }
-    (0..compact.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&compact[i..i + 2], 16).map_err(|_| "Invalid hex pattern".into())
-        })
-        .collect()
+
+    #[test]
+    fn wildcard_matcher_checks_bounds_and_literals() {
+        let p = [Some(b'a'), None, Some(b'c')];
+        assert!(matches_at(b"abc", 0, &p));
+        assert!(!matches_at(
+            b"axc",
+            0,
+            &[Some(b'a'), Some(b'b'), Some(b'c')]
+        ));
+        assert!(!matches_at(b"ab", 0, &p));
+    }
 }
 
 #[derive(Clone)]

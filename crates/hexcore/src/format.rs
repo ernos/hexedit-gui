@@ -278,13 +278,13 @@ mod search_tests {
         let cancel = AtomicBool::new(false);
         let source = Mem(b"abbb-abbb".to_vec());
         let result = engine
-            .count_all_document(&source, b"bb", 0, 10, &cancel)
+            .count_all_document(&source, b"bb", 0, 10, &cancel, |_, _| {})
             .unwrap();
         assert_eq!(result.hits, vec![1, 2, 6, 7]);
         assert_eq!(result.count, 4);
         assert_eq!(result.progress_bytes, source.len());
         let capped = engine
-            .count_all_document(&source, b"bb", 0, 2, &cancel)
+            .count_all_document(&source, b"bb", 0, 2, &cancel, |_, _| {})
             .unwrap();
         assert_eq!(capped.hits, vec![1, 2]);
         assert_eq!(capped.count, 4);
