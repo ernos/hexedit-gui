@@ -131,11 +131,6 @@ claim GUI verification from a headless build alone.
 Keep this list current: remove entries when fixed, add entries with enough detail
 to reproduce.
 
-### BUG-2 — The space between bytes are selectable
-
-- **Status:** open.
-- **Symptom:** The empty spaces between hexadecimal bytepairs are selectable. They shouldn't be. The box for selection of a pair of bytes is also a few pixels to small.
-
 ## Future features
 
 These are requested features, not implemented. Add tests and update this list

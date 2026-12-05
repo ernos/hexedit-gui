@@ -18,10 +18,10 @@ use hexcore::{ByteSource, EditableDocument, SearchEngine};
 const BYTES_PER_ROW: usize = 16;
 const ROW_HEIGHT: f32 = 20.0;
 const GUTTER_WIDTH: f32 = 92.0;
-const HEX_CELL_WIDTH: f32 = 25.0;
-const ASCII_CELL_WIDTH: f32 = 10.0;
+const ASCII_GAP: f32 = 18.0;
 const LEFT_PAD: f32 = 12.0;
 const TOP_PAD: f32 = 8.0;
+const MONO_FONT: &str = "Monospace 10";
 const SEARCH_RESULT_CAP: usize = 4096;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1361,6 +1361,46 @@ mod render_geometry_tests {
         );
         assert!(band_height >= ROW_HEIGHT / 2.0, "band too small to see");
     }
+
+    // BUG-2: the fixed 25px cell width drifted from the real glyph advance, so
+    // the separator space between bytes became selectable and the selection box
+    // no longer matched the two hex digits. Hit testing and highlight geometry
+    // must be derived from the measured advance.
+    #[test]
+    fn hex_hit_rejects_separator_and_maps_nibbles() {
+        let m = GridMetrics::from_advance(6.0); // 2 digits = 12px, stride = 18px
+        assert_eq!(m.hex_hit(0.0), Some((0, true)));
+        assert_eq!(m.hex_hit(5.9), Some((0, true)));
+        assert_eq!(m.hex_hit(6.0), Some((0, false)));
+        assert_eq!(m.hex_hit(11.9), Some((0, false)));
+        // The separator space after "HH" is not part of either byte.
+        assert_eq!(m.hex_hit(12.0), None);
+        assert_eq!(m.hex_hit(17.9), None);
+        // Next byte starts at stride.
+        assert_eq!(m.hex_hit(18.0), Some((1, true)));
+        assert_eq!(m.hex_hit(24.0), Some((1, false)));
+        // Past the last column.
+        let last_start = m.byte_stride() * 15.0;
+        assert_eq!(m.hex_hit(last_start), Some((15, true)));
+        assert_eq!(m.hex_hit(last_start + 6.0), Some((15, false)));
+        assert_eq!(m.hex_hit(last_start + 12.0), None);
+        assert_eq!(m.hex_hit(m.byte_stride() * 16.0), None);
+        assert_eq!(m.hex_hit(-0.1), None);
+    }
+
+    #[test]
+    fn byte_box_covers_two_digits_not_separator() {
+        let m = GridMetrics::from_advance(6.6);
+        let byte_width = m.byte_width();
+        let stride = m.byte_stride();
+        assert!((byte_width - 13.2).abs() < 0.01);
+        assert!((stride - 19.8).abs() < 0.01);
+        // The highlight for a whole byte must cover exactly the two glyphs.
+        assert!(byte_width < stride);
+        // Column positions are stride-aligned, so they do not drift.
+        assert!((m.byte_x(15) - 15.0 * stride).abs() < 0.01);
+        assert!((m.ascii_x() - 16.0 * stride - ASCII_GAP).abs() < 0.01);
+    }
 }
 
 #[derive(Clone)]
@@ -1472,6 +1512,96 @@ glib::wrapper! {
     pub struct HexGridWidget(ObjectSubclass<imp::HexGridWidget>) @extends Widget, @implements gtk::Buildable, gtk::ConstraintTarget;
 }
 
+/// Horizontal geometry of the hex and ASCII columns, measured from the font the
+/// grid actually draws with. The glyph advance is not an integer, so a
+/// hard-coded cell width drifts across the row: by the last column the
+/// selection box no longer sits on its byte and the space between byte pairs
+/// becomes selectable. Every hit test and every horizontal highlight rect must
+/// go through this struct.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GridMetrics {
+    advance: f32,
+}
+
+impl GridMetrics {
+    /// Each byte is drawn as `HH` followed by one separator space.
+    const BYTE_CHARS: f32 = 3.0;
+
+    fn from_advance(advance: f32) -> Self {
+        Self { advance }
+    }
+
+    fn char_width(self) -> f32 {
+        self.advance
+    }
+
+    fn byte_stride(self) -> f32 {
+        self.advance * Self::BYTE_CHARS
+    }
+
+    /// Width of the two hex digits that make up one byte, excluding the
+    /// separator space after them.
+    fn byte_width(self) -> f32 {
+        self.advance * 2.0
+    }
+
+    fn byte_x(self, column: usize) -> f32 {
+        column as f32 * self.byte_stride()
+    }
+
+    /// Offset of the ASCII column from the first hex digit.
+    fn ascii_x(self) -> f32 {
+        self.byte_stride() * BYTES_PER_ROW as f32 + ASCII_GAP
+    }
+
+    /// Maps an x offset from the first hex digit to `(column, high_nibble)`.
+    /// The separator space between bytes is not part of a cell and maps to
+    /// `None` instead of selecting the neighbouring byte.
+    fn hex_hit(self, x: f32) -> Option<(usize, bool)> {
+        if x < 0.0 {
+            return None;
+        }
+        let column = (x / self.byte_stride()).floor() as usize;
+        if column >= BYTES_PER_ROW {
+            return None;
+        }
+        let offset = x - self.byte_x(column);
+        if offset < self.char_width() {
+            Some((column, true))
+        } else if offset < self.byte_width() {
+            Some((column, false))
+        } else {
+            None
+        }
+    }
+
+    /// Maps an x offset from the first ASCII character to its column.
+    fn ascii_hit(self, x: f32) -> Option<usize> {
+        let x = x - self.ascii_x();
+        if x < 0.0 {
+            return None;
+        }
+        let column = (x / self.char_width()).floor() as usize;
+        (column < BYTES_PER_ROW).then_some(column)
+    }
+}
+
+fn mono_font_description() -> pango::FontDescription {
+    pango::FontDescription::from_string(MONO_FONT)
+}
+
+/// Measures the monospace advance with the same font `snapshot_hex_grid` draws
+/// with, so hit testing, boxes, and glyphs share one coordinate space.
+fn grid_metrics(widget: &HexGridWidget) -> GridMetrics {
+    let layout = widget.create_pango_layout(None);
+    layout.set_font_description(Some(&mono_font_description()));
+    layout.set_text("0000000000000000");
+    let (_, logical) = layout.extents();
+    GridMetrics::from_advance(
+        logical.width() as f32 / pango::SCALE as f32 / BYTES_PER_ROW as f32,
+    )
+}
+
 fn handle_click(app: &AppState, widget: &HexGridWidget, x: f32, y: f32) {
     let mut state = app.inner.borrow_mut();
     if state.file_len == 0 || y < TOP_PAD + ROW_HEIGHT {
@@ -1479,15 +1609,23 @@ fn handle_click(app: &AppState, widget: &HexGridWidget, x: f32, y: f32) {
     }
     let visible_row = ((y - TOP_PAD - ROW_HEIGHT * 2.0).max(0.0) / ROW_HEIGHT).floor() as u64;
     let row = state.top_row.saturating_add(visible_row);
+    let metrics = grid_metrics(widget);
     let x = x - LEFT_PAD - GUTTER_WIDTH;
-    let column = if x < 16.0 * HEX_CELL_WIDTH {
-        (x.max(0.0) / HEX_CELL_WIDTH).floor() as usize
+    let (column, nibble_high) = if x < metrics.ascii_x() {
+        match metrics.hex_hit(x) {
+            Some(hit) => hit,
+            // Gutter, the separator spaces between byte pairs, and the gap
+            // before the ASCII column are not selectable.
+            None => return,
+        }
     } else {
-        let ascii_x = x - 16.0 * HEX_CELL_WIDTH - 18.0;
-        (ascii_x.max(0.0) / ASCII_CELL_WIDTH).floor() as usize
-    }
-    .min(BYTES_PER_ROW - 1);
+        match metrics.ascii_hit(x) {
+            Some(column) => (column, true),
+            None => return,
+        }
+    };
     state.caret = (row * BYTES_PER_ROW as u64 + column as u64).min(state.file_len - 1);
+    state.nibble_high = nibble_high;
     set_status(
         &state,
         &format!("Offset 0x{:X} ({})", state.caret, state.caret),
@@ -1519,15 +1657,17 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
     let selected_bg = gtk::gdk::RGBA::new(0.17, 0.43, 0.79, 0.92);
     let search_bg = gtk::gdk::RGBA::new(0.96, 0.72, 0.18, 0.32);
     let mut bytes = [0u8; BYTES_PER_ROW];
+    let font = mono_font_description();
     let hex_layout = widget.create_pango_layout(None);
-    hex_layout.set_font_description(Some(&pango::FontDescription::from_string("Monospace 10")));
+    hex_layout.set_font_description(Some(&font));
     let ascii_layout = widget.create_pango_layout(None);
-    ascii_layout.set_font_description(Some(&pango::FontDescription::from_string("Monospace 10")));
+    ascii_layout.set_font_description(Some(&font));
     let offset_layout = widget.create_pango_layout(None);
-    offset_layout.set_font_description(Some(&pango::FontDescription::from_string("Monospace 10")));
+    offset_layout.set_font_description(Some(&font));
 
     let x_hex = LEFT_PAD + GUTTER_WIDTH;
-    let x_ascii = x_hex + 16.0 * HEX_CELL_WIDTH + 18.0;
+    let metrics = grid_metrics(widget);
+    let x_ascii = x_hex + metrics.ascii_x();
     let header = "Offset     00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F     ASCII";
     offset_layout.set_text(header);
     snapshot.save();
@@ -1555,12 +1695,12 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
 
         if let Some(found) = state.highlighter {
             if found / BYTES_PER_ROW as u64 == row {
-                let col = (found % BYTES_PER_ROW as u64) as f32;
+                let col = (found % BYTES_PER_ROW as u64) as usize;
                 let (band_top, band_height) = row_highlight_band(y);
                 let rect = gtk::graphene::Rect::new(
-                    x_hex + col * HEX_CELL_WIDTH,
+                    x_hex + metrics.byte_x(col),
                     band_top,
-                    HEX_CELL_WIDTH,
+                    metrics.byte_width(),
                     band_height,
                 );
                 snapshot.append_color(&search_bg, &rect);
@@ -1572,13 +1712,13 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
             let nibble_x = if state.nibble_high {
                 0.0
             } else {
-                HEX_CELL_WIDTH / 2.0
+                metrics.char_width()
             };
             let (band_top, band_height) = row_highlight_band(y);
             let rect = gtk::graphene::Rect::new(
-                x_hex + caret_col as f32 * HEX_CELL_WIDTH + nibble_x,
+                x_hex + metrics.byte_x(caret_col) + nibble_x,
                 band_top,
-                HEX_CELL_WIDTH / 2.0,
+                metrics.char_width(),
                 band_height,
             );
             snapshot.append_color(&selected_bg, &rect);
@@ -1862,8 +2002,9 @@ mod ui_regressions {
             surface.height() as usize,
         );
         let data = surface.data().unwrap();
+        let metrics = grid_metrics(&grid.widget);
         let x0 = (LEFT_PAD + GUTTER_WIDTH) as usize;
-        let x1 = (x0 + (HEX_CELL_WIDTH / 2.0) as usize).min(width);
+        let x1 = (x0 + metrics.char_width().floor() as usize).max(x0 + 1).min(width);
         let blue_rows: Vec<usize> = (0..height)
             .filter(|&y| {
                 (x0..x1).any(|x| {
