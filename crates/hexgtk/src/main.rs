@@ -6,6 +6,23 @@ use gtk::{Application, ApplicationWindow};
 const APP_ID: &str = "io.hexforge.HexForge";
 
 fn main() -> glib::ExitCode {
+    let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|arg| arg == "--self-test-m3") {
+        let Some(path) = args.get(2) else {
+            eprintln!("usage: hexforge --self-test-m3 FILE");
+            return glib::ExitCode::FAILURE;
+        };
+        return match ui::AppState::self_test_m3(path.into()) {
+            Ok(()) => {
+                println!("M3 self-test passed");
+                glib::ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("M3 self-test failed: {error}");
+                glib::ExitCode::FAILURE
+            }
+        };
+    }
     let app = Application::builder().application_id(APP_ID).build();
     app.connect_activate(build_ui);
     app.run()

@@ -196,10 +196,13 @@ This is the **release verification matrix**, not a claim that those distro tests
 
 - Added `EditableDocument`: regular-file-only, fixed-size, positional-read base plus sparse 64 KiB dirty-page overlays. Source file is unchanged until explicit Save.
 - Added `ByteEdit` transactions, one-nibble-at-a-time overwrite, undo/redo, dirty-byte tracking, and stale-edit checks. Save writes a same-directory `create_new` temporary file, fsyncs, preserves mode and atime/mtime where possible, rechecks device/inode/size/mtime/ctime, then renames and reopens. On a conflict/error, dirty overlay remains and temp is cleaned.
-- GTK now has Save/Undo/Redo controls, dirty marker, high/low nibble caret/editing, Ctrl+Z/Ctrl+Y, and a Save/Discard/Cancel close prompt. Open refuses dirty replacement for now; Save As, copy/paste and a discard prompt before Open remain unimplemented.
-- Core tests cover original source unchanged before save, overlay reads, transaction undo/redo, byte revert semantics, successful save + clean history, external replacement conflict refusal, temp cleanup, mode preservation, EOF/directory rejection. Current workspace: 18 tests pass; strict Clippy passes. GTK compiles and Xvfb fixture smoke remains live; Mesa DRI3 warning noted.
+- GTK has Save/Undo/Redo controls, dirty marker, high/low nibble caret/editing, Ctrl+Z/Ctrl+Y, and Save/Discard/Cancel prompts on close and before Open replaces a dirty document.
+- **Save As scope decision:** deferred to v2. In v1, Save atomically replaces only the file opened for editing; there is no Save As action. This avoids ambiguous target metadata/conflict semantics in the first editor release. Copy/paste remains unimplemented.
+- Core tests cover source unchanged before save, overlay reads, undo/redo, byte reversion, successful save, external modification refusal, temp cleanup, mode preservation, directory rejection, and injected write/fsync/timestamp/pre-rename/rename failures. Current workspace: 20 tests pass; strict Clippy passes.
+- Opt-in `hexforge --self-test-m3 FILE` under Xvfb exercises a nibble-style edit, overlay readback, undo, redo, save, and final file-byte verification. Test run passed (`abcdef…` → `Abcdef…`). This is programmatic UI/core integration, not real keyboard/mouse automation.
+- Save uses a same-directory temporary file, fsync, metadata check and rename. **Not crash-safe journaling**; power-loss and filesystem semantics vary. Ownership/ACL/xattrs are not preserved beyond mode and best-effort atime/mtime. Symlinks are rejected by `symlink_metadata` as non-regular files.
 
-**Gate status:** core happy-path and conflict tests pass, but M3 is **not complete**. Still required: save-failure injection/rename interruption tests; metadata/ownership and symlink policy review; close-dialog and edit interactions driven under UI automation; Save As or an explicit scope decision; Open-with-dirty confirmation; keyboard/mouse matrix; real desktop test. Avoid claiming crash-safe recovery/journaling—this is atomic temp/rename only, and filesystem/power-loss semantics vary.
+**Gate status:** core save failure and conflict tests pass; Open/Close prompts compile and the edit/save workflow self-test passes. M3 remains in progress pending automated native input/dialog response testing, save-failure runs on supported filesystems, keyboard/mouse matrix, and one real desktop Wayland/X11 test. The environment lacks `xdotool`, AT-SPI launcher and an actual desktop compositor, so those checks are not claimed.
 
 ### M4 — Search and analysis UX (3–5 days)
 
@@ -267,7 +270,7 @@ M0 is complete; none of these roadmap questions block the v1 implementation.
 
 ## 8. Next action
 
-M0 support contract is complete; M1 cold-storage benchmarking and M2 visual/real-desktop validation remain open. M3 core overlay/undo/save tests pass and the GTK edit/save path compiles, but UI automation and injected save-failure tests are outstanding. Next add fault injection for temp write/fsync/rename failures, explicitly decide Save As vs overwrite-only, automate nibble edit→undo→save/reopen and close/open dirty prompts, and validate on a real Wayland/X11 session. Do not call M3 complete until those safety gates pass.
+M0 support contract is complete; M1 cold-storage benchmarking and M2 visual/real-desktop validation remain open. M3 now has injected write/fsync/timestamp/pre-rename/rename failures, a Save As deferral decision, and an Xvfb edit→undo→redo→save self-test. Remaining: automate actual native input/dialog response paths, run filesystem failure tests on supported distros, test close/open dirty prompt responses and keyboard/mouse matrix, and validate on a real Wayland/X11 session. Do not call M3 complete until those gates pass.
 
 ---
 

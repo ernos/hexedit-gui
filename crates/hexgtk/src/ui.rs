@@ -106,6 +106,33 @@ impl AppState {
         }
     }
 
+    pub fn self_test_m3(path: PathBuf) -> Result<(), String> {
+        let mut document = EditableDocument::open(&path).map_err(|e| e.to_string())?;
+        let original = document.read_byte(0).map_err(|e| e.to_string())?;
+        let edited = (original & 0x0f) | (0x4 << 4);
+        document
+            .apply_edit(0, original, edited)
+            .map_err(|e| e.to_string())?;
+        if document.read_byte(0).map_err(|e| e.to_string())? != edited {
+            return Err("overlay readback failed".into());
+        }
+        if !document.undo().map_err(|e| e.to_string())? {
+            return Err("undo returned false".into());
+        }
+        if document.read_byte(0).map_err(|e| e.to_string())? != original {
+            return Err("undo byte mismatch".into());
+        }
+        if !document.redo().map_err(|e| e.to_string())? {
+            return Err("redo returned false".into());
+        }
+        document.save().map_err(|e| e.to_string())?;
+        let saved = std::fs::read(&path).map_err(|e| e.to_string())?;
+        if saved.first().copied() != Some(edited) {
+            return Err("saved byte mismatch".into());
+        }
+        Ok(())
+    }
+
     fn undo(&self, grid: &HexGrid) -> Result<(), String> {
         let state = self.inner.borrow_mut();
         let document = state
@@ -246,7 +273,6 @@ impl AppState {
                 cancel,
             )
         };
-
         let weak_state = Rc::downgrade(&self.inner);
         let widget = grid.widget.clone();
         let (sender, receiver) = std::sync::mpsc::channel::<Result<Option<u64>, String>>();
@@ -257,8 +283,8 @@ impl AppState {
                 let Some(inner) = weak_state.upgrade() else {
                     return glib::ControlFlow::Break;
                 };
-                let state_handle = AppState { inner };
-                let mut state = state_handle.inner.borrow_mut();
+                let handle = AppState { inner };
+                let mut state = handle.inner.borrow_mut();
                 if generation != state.worker_generation {
                     return glib::ControlFlow::Break;
                 }
@@ -279,10 +305,7 @@ impl AppState {
                         set_status(&state, &format!("Found at 0x{offset:X} ({offset})"));
                     }
                     Ok(None) => set_status(&state, "No match after caret"),
-                    Err(error) if error.contains("cancelled") => {
-                        set_status(&state, "Search cancelled")
-                    }
-                    Err(error) => set_status(&state, &format!("Search error: {error}")),
+                    Err(error) => set_status(&state, &format!("Search failed: {error}")),
                 }
                 drop(state);
                 widget.queue_draw();
@@ -296,7 +319,7 @@ impl AppState {
             let result = match document.lock() {
                 Ok(document) => engine
                     .find_first_source(&*document, &pattern, from, &cancel)
-                    .map_err(|error| error.to_string()),
+                    .map_err(|e| e.to_string()),
                 Err(_) => Err("Document lock poisoned".to_string()),
             };
             let _ = sender.send(result);
@@ -515,36 +538,42 @@ pub fn build_main_window_with_path(
             .as_ref()
             .is_some_and(|doc| doc.lock().map(|d| d.is_dirty()).unwrap_or(false));
         if dirty {
-            let state = state_for_open.inner.borrow();
-            set_status(
-                &state,
-                "Unsaved changes — use Save before opening another file",
-            );
-            return;
-        }
-        let chooser = FileChooserNative::new(
-            Some("Open binary file"),
-            Some(&window_for_open),
-            FileChooserAction::Open,
-            Some("Open"),
-            Some("Cancel"),
-        );
-        let state = state_for_open.clone();
-        let grid = grid_for_open.clone();
-        chooser.connect_response(move |chooser, response| {
-            if response == ResponseType::Accept {
-                if let Some(file) = chooser.file() {
-                    if let Some(path) = file.path() {
-                        if let Err(error) = state.open_path(path, &grid) {
-                            let inner = state.inner.borrow();
-                            set_status(&inner, &format!("Open failed: {error}"));
+            let prompt = gtk::MessageDialog::builder()
+                .transient_for(&window_for_open)
+                .modal(true)
+                .message_type(gtk::MessageType::Warning)
+                .buttons(gtk::ButtonsType::None)
+                .text("Unsaved changes")
+                .secondary_text("Save changes before opening another file?")
+                .build();
+            prompt.add_button("Save", gtk::ResponseType::Accept);
+            prompt.add_button("Discard", gtk::ResponseType::Reject);
+            prompt.add_button("Cancel", gtk::ResponseType::Cancel);
+            let state = state_for_open.clone();
+            let grid = grid_for_open.clone();
+            let window = window_for_open.clone();
+            prompt.connect_response(move |dialog, response| {
+                dialog.close();
+                match response {
+                    gtk::ResponseType::Accept => {
+                        if state.save(&grid).is_ok() {
+                            show_open_chooser(&window, state.clone(), grid.clone());
                         }
                     }
+                    gtk::ResponseType::Reject => {
+                        show_open_chooser(&window, state.clone(), grid.clone());
+                    }
+                    _ => {}
                 }
-            }
-            chooser.destroy();
-        });
-        chooser.show();
+            });
+            prompt.present();
+            return;
+        }
+        show_open_chooser(
+            &window_for_open,
+            state_for_open.clone(),
+            grid_for_open.clone(),
+        );
     });
 
     let grid_for_goto = grid.clone();
@@ -606,6 +635,28 @@ pub fn build_main_window_with_path(
 
     grid.widget.grab_focus();
     root.upcast()
+}
+
+fn show_open_chooser(window: &ApplicationWindow, state: AppState, grid: HexGrid) {
+    let chooser = FileChooserNative::new(
+        Some("Open binary file"),
+        Some(window),
+        FileChooserAction::Open,
+        Some("Open"),
+        Some("Cancel"),
+    );
+    chooser.connect_response(move |chooser, response| {
+        if response == ResponseType::Accept {
+            if let Some(path) = chooser.file().and_then(|file| file.path()) {
+                if let Err(error) = state.open_path(path, &grid) {
+                    let inner = state.inner.borrow();
+                    set_status(&inner, &format!("Open failed: {error}"));
+                }
+            }
+        }
+        chooser.destroy();
+    });
+    chooser.show();
 }
 
 fn parse_hex_pattern(text: &str) -> Result<Vec<u8>, String> {

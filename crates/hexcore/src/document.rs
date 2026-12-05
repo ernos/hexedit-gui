@@ -12,6 +12,8 @@ use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::buffer::{ByteSource, PAGE_SIZE};
 
@@ -70,6 +72,16 @@ impl FileStamp {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SaveFaultPoint {
+    CreateTemp = 1,
+    Write = 2,
+    SyncTemp = 3,
+    SetTimestamps = 4,
+    BeforeRename = 5,
+    Rename = 6,
+}
+
 pub struct EditableDocument {
     path: PathBuf,
     file: File,
@@ -82,6 +94,8 @@ pub struct EditableDocument {
     redo: Vec<Vec<ByteEdit>>,
     max_undo_bytes: usize,
     undo_bytes: usize,
+    #[cfg(test)]
+    save_fault: AtomicU8,
 }
 
 impl EditableDocument {
@@ -114,6 +128,8 @@ impl EditableDocument {
             redo: Vec::new(),
             max_undo_bytes: 8 * 1024 * 1024,
             undo_bytes: 0,
+            #[cfg(test)]
+            save_fault: AtomicU8::new(0),
         })
     }
 
@@ -269,6 +285,8 @@ impl EditableDocument {
             .unwrap_or("hexforge-file");
         let mut temp_path = None;
         let mut temp_file = None;
+        #[cfg(test)]
+        self.fail_if(SaveFaultPoint::CreateTemp)?;
         for attempt in 0..32u8 {
             let candidate = parent.join(format!(
                 ".{name}.hexforge-{}-{attempt}.tmp",
@@ -301,12 +319,18 @@ impl EditableDocument {
             let mut offset = 0u64;
             let mut chunk = vec![0u8; 1024 * 1024];
             while offset < self.len {
+                #[cfg(test)]
+                self.fail_if(SaveFaultPoint::Write)?;
                 let size = (self.len - offset).min(chunk.len() as u64) as usize;
                 self.read_at(offset, &mut chunk[..size])?;
                 output.write_all(&chunk[..size])?;
                 offset += size as u64;
             }
+            #[cfg(test)]
+            self.fail_if(SaveFaultPoint::SyncTemp)?;
             output.sync_all()?;
+            #[cfg(test)]
+            self.fail_if(SaveFaultPoint::SetTimestamps)?;
             set_file_times(
                 &output,
                 self.stamp.atime_sec,
@@ -320,6 +344,10 @@ impl EditableDocument {
             // Recheck the pathname immediately before rename. This avoids replacing
             // a file another process swapped in during the temp write.
             self.check_for_external_change()?;
+            #[cfg(test)]
+            self.fail_if(SaveFaultPoint::BeforeRename)?;
+            #[cfg(test)]
+            self.fail_if(SaveFaultPoint::Rename)?;
             fs::rename(&temp_path, &self.path)?;
             if let Ok(dir) = File::open(parent) {
                 let _ = dir.sync_all();
@@ -347,6 +375,23 @@ impl EditableDocument {
             bytes_written: written,
             dirty_bytes: changed,
         })
+    }
+
+    #[cfg(test)]
+    fn set_save_fault(&mut self, point: SaveFaultPoint) {
+        self.save_fault.store(point as u8, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn fail_if(&self, point: SaveFaultPoint) -> io::Result<()> {
+        if self
+            .save_fault
+            .compare_exchange(point as u8, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return Err(io::Error::other(format!("injected save fault: {point:?}")));
+        }
+        Ok(())
     }
 
     fn check_for_external_change(&self) -> io::Result<()> {
@@ -627,6 +672,43 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"Content");
         drop(document);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn save_faults_preserve_original_dirty_state_and_cleanup_temp() {
+        for point in [
+            SaveFaultPoint::Write,
+            SaveFaultPoint::SyncTemp,
+            SaveFaultPoint::SetTimestamps,
+            SaveFaultPoint::BeforeRename,
+            SaveFaultPoint::Rename,
+        ] {
+            let path = fixture(b"abcdef");
+            let mut document = EditableDocument::open(&path).unwrap();
+            document.apply_edit(1, b'b', b'B').unwrap();
+            document.set_save_fault(point);
+            let err = document.save().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Other, "fault {point:?}");
+            assert_eq!(fs::read(&path).unwrap(), b"abcdef", "fault {point:?}");
+            assert!(document.is_dirty(), "fault {point:?} cleared dirty state");
+            let name = path.file_name().unwrap().to_string_lossy();
+            let temps: Vec<_> = fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(&format!(".{name}.hexforge-"))
+                })
+                .collect();
+            assert!(
+                temps.is_empty(),
+                "fault {point:?} left temp files: {temps:?}"
+            );
+            drop(document);
+            fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

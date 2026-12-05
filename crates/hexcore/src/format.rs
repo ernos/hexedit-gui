@@ -254,6 +254,44 @@ mod search_tests {
     }
 
     #[test]
+    fn count_all_document_matches_slice_count_and_boundaries() {
+        use crate::buffer::ByteSource;
+        use crate::search::SearchEngine;
+        use std::sync::atomic::AtomicBool;
+
+        struct Mem(Vec<u8>);
+        impl ByteSource for Mem {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+                let offset = offset as usize;
+                if offset >= self.0.len() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.0.len() - offset);
+                buf[..n].copy_from_slice(&self.0[offset..offset + n]);
+                Ok(n)
+            }
+        }
+        let engine = SearchEngine::with_config(2, 4, 0);
+        let cancel = AtomicBool::new(false);
+        let source = Mem(b"abbb-abbb".to_vec());
+        let result = engine
+            .count_all_document(&source, b"bb", 0, 10, &cancel)
+            .unwrap();
+        assert_eq!(result.hits, vec![1, 2, 6, 7]);
+        assert_eq!(result.count, 4);
+        assert_eq!(result.progress_bytes, source.len());
+        let capped = engine
+            .count_all_document(&source, b"bb", 0, 2, &cancel)
+            .unwrap();
+        assert_eq!(capped.hits, vec![1, 2]);
+        assert_eq!(capped.count, 4);
+        assert!(capped.truncated);
+    }
+
+    #[test]
     fn find_all_reports_boundary_hits_and_cancellation() {
         let engine = SearchEngine::with_config(2, 4, 0);
         let cancel = AtomicBool::new(false);

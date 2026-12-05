@@ -40,6 +40,8 @@ pub struct FindAll {
     pub truncated: bool,
     pub bytes_scanned: u64,
     pub elapsed_ns: u128,
+    /// Number of bytes already inspected when a cancellable scan stopped.
+    pub progress_bytes: u64,
     /// Whether cancellation interrupted this operation. Partial results are not final.
     pub cancelled: bool,
 }
@@ -217,6 +219,7 @@ impl SearchEngine {
                 truncated: false,
                 bytes_scanned: 0,
                 elapsed_ns: start_time.elapsed().as_nanos(),
+                progress_bytes: 0,
                 cancelled: cancel.load(Ordering::Relaxed),
             };
         }
@@ -226,9 +229,10 @@ impl SearchEngine {
         let chunk = self.chunk.max(plen).max(1);
         let n = hay.len();
         let n_chunks = n.div_ceil(chunk);
+        let bounded_limit = limit.min(1_000_000);
 
         // Chunks are scanned in parallel but results must be reported in file order,
-        // so each chunk returns its own (small) hit list and we concatenate.
+        // so each chunk returns its own hit list, capped globally after collection.
         let per_chunk: Vec<Vec<u64>> = self.install_pool(|| {
             (0..n_chunks)
                 .into_par_iter()
@@ -263,7 +267,7 @@ impl SearchEngine {
         for local in per_chunk {
             count += local.len() as u64;
             for h in local {
-                if hits.len() < limit {
+                if hits.len() < bounded_limit {
                     hits.push(h);
                 } else {
                     truncated = true;
@@ -278,8 +282,170 @@ impl SearchEngine {
             truncated: !cancelled && truncated,
             bytes_scanned: if cancelled { 0 } else { n as u64 },
             elapsed_ns: start_time.elapsed().as_nanos(),
+            progress_bytes: if cancelled { 0 } else { n as u64 },
             cancelled,
         }
+    }
+
+    /// Count all overlapping matches and retain only the first `limit` offsets.
+    /// A zero `limit` still counts matches. Cancellation returns an explicit flag and
+    /// no partial count, while `progress_bytes` reports completed chunk coverage.
+    pub fn count_all_slice(
+        &self,
+        hay: &[u8],
+        needle: &[u8],
+        from: usize,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> FindAll {
+        let started = Instant::now();
+        let mut result = FindAll {
+            hits: Vec::with_capacity(limit.min(4096)),
+            count: 0,
+            truncated: false,
+            bytes_scanned: 0,
+            elapsed_ns: 0,
+            progress_bytes: 0,
+            cancelled: false,
+        };
+        if needle.is_empty() || from >= hay.len() {
+            result.elapsed_ns = started.elapsed().as_nanos();
+            return result;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            result.cancelled = true;
+            result.elapsed_ns = started.elapsed().as_nanos();
+            return result;
+        }
+        let data = &hay[from..];
+        let chunk = self.chunk.max(needle.len()).max(1);
+        let mut cursor = 0usize;
+        while cursor < data.len() {
+            if cancel.load(Ordering::Relaxed) {
+                result.hits.clear();
+                result.count = 0;
+                result.truncated = false;
+                result.cancelled = true;
+                result.elapsed_ns = started.elapsed().as_nanos();
+                return result;
+            }
+            let end = (cursor + chunk).min(data.len());
+            let scan_end = (end + needle.len().saturating_sub(1)).min(data.len());
+            let mut search_from = cursor;
+            while search_from < scan_end {
+                let Some(rel) = memmem::find(&data[search_from..scan_end], needle) else {
+                    break;
+                };
+                let found = search_from + rel;
+                if found >= end {
+                    break;
+                }
+                result.count = result.count.saturating_add(1);
+                if result.hits.len() < limit {
+                    result.hits.push((from + found) as u64);
+                } else {
+                    result.truncated = true;
+                }
+                search_from = found + 1;
+            }
+            result.progress_bytes = end as u64;
+            cursor = end;
+        }
+        result.bytes_scanned = data.len() as u64;
+        result.elapsed_ns = started.elapsed().as_nanos();
+        result
+    }
+
+    /// Count all overlapping matches from a byte source, retaining only `limit`
+    /// offsets. `progress` is called from this worker thread after each chunk and
+    /// must not block or touch UI state.
+    pub fn count_all_document(
+        &self,
+        src: &dyn ByteSource,
+        needle: &[u8],
+        from: u64,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> io::Result<FindAll> {
+        let started = Instant::now();
+        let len = src.len();
+        let mut result = FindAll {
+            hits: Vec::with_capacity(limit.min(4096)),
+            count: 0,
+            truncated: false,
+            bytes_scanned: 0,
+            elapsed_ns: 0,
+            progress_bytes: 0,
+            cancelled: false,
+        };
+        if needle.is_empty() || from >= len {
+            result.elapsed_ns = started.elapsed().as_nanos();
+            return Ok(result);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            result.cancelled = true;
+            result.elapsed_ns = started.elapsed().as_nanos();
+            return Ok(result);
+        }
+        let chunk = self.chunk.max(needle.len()).max(1);
+        let mut buffer = vec![0u8; chunk + needle.len().saturating_sub(1)];
+        let mut carry = 0usize;
+        let mut offset = from;
+        while offset < len {
+            if cancel.load(Ordering::Relaxed) {
+                result.hits.clear();
+                result.count = 0;
+                result.truncated = false;
+                result.cancelled = true;
+                result.elapsed_ns = started.elapsed().as_nanos();
+                return Ok(result);
+            }
+            let want = chunk.min((len - offset) as usize);
+            let n = src.read_at(offset, &mut buffer[carry..carry + want])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "byte source returned 0 before its advertised length",
+                ));
+            }
+            let scan_len = carry + n;
+            let valid_starts_end = scan_len.saturating_sub(needle.len().saturating_sub(1));
+            let mut search_from = 0usize;
+            while search_from < valid_starts_end {
+                if cancel.load(Ordering::Relaxed) {
+                    result.hits.clear();
+                    result.count = 0;
+                    result.truncated = false;
+                    result.cancelled = true;
+                    result.elapsed_ns = started.elapsed().as_nanos();
+                    return Ok(result);
+                }
+                let Some(rel) = memmem::find(&buffer[search_from..scan_len], needle) else {
+                    break;
+                };
+                let found = search_from + rel;
+                if found >= valid_starts_end {
+                    break;
+                }
+                result.count = result.count.saturating_add(1);
+                if result.hits.len() < limit {
+                    result
+                        .hits
+                        .push(offset.saturating_sub(carry as u64) + found as u64);
+                } else {
+                    result.truncated = true;
+                }
+                search_from = found + 1;
+            }
+            let keep = needle.len().saturating_sub(1).min(scan_len);
+            buffer.copy_within(scan_len - keep..scan_len, 0);
+            carry = keep;
+            offset += n as u64;
+            result.progress_bytes = offset.saturating_sub(from);
+        }
+        result.bytes_scanned = len - from;
+        result.elapsed_ns = started.elapsed().as_nanos();
+        Ok(result)
     }
 
     /// Search any [`ByteSource`] without requiring a memory map: reads `chunk`-sized
