@@ -1,3 +1,4 @@
 target/
 commit-message.md
 Cargo.lock
+qa/
