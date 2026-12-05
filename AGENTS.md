@@ -28,6 +28,11 @@ RHEL 9+, and current Fedora, x86_64 only.
   - `src/main.rs` — entry point, positional file arg (if it is a file), `HEXFORGE_TEST_FILE` fallback, `--self-test-m3 FILE`.
   - `src/ui.rs` — `AppState`, window/actions/dialogs, search UI and worker,
     `HexGrid` custom widget (`WidgetImpl::snapshot`), key handling.
+  - `src/plugin.rs` — out-of-process plugin host: manifest discovery (TOML subset),
+    JSON line protocol over stdin/stdout, async worker calls, capability dispatch.
+- `plugins/` — example plugins discovered from the repo working directory.
+  - `comments/` — comment-column/annotation plugin (`;` to set a comment).
+  - `xor/` — XOR transform example (transform/command/inspect).
 - `qa/` — screenshots and other evidence. Untracked by convention; do not commit
   it unless the user explicitly asks.
 - `commit-message.md` — gitignored scratch file holding the message for the next
@@ -91,6 +96,9 @@ claim GUI verification from a headless build alone.
 - Never do file I/O or a search on the GTK main thread. Use a worker thread plus
   `std::sync::mpsc` and `glib::timeout_add_local`; bump `worker_generation` so a
   stale result is discarded, and cancel the previous `AtomicBool`.
+- Plugin work is also off the GTK main thread. Plugin processes are spawned on
+  worker threads; results are polled back via `glib::timeout_add_local`. Never
+  block the GTK main thread waiting for a plugin.
 - `std::sync::Mutex<EditableDocument>` is **not reentrant**. Drop the guard before
   calling `AppState::update_edit_actions`, save/undo helpers, or anything else
   that may lock the document again. Holding it across those calls deadlocks the
@@ -112,6 +120,9 @@ claim GUI verification from a headless build alone.
   and counts a straddling match exactly once (only matches that *start* inside a
   chunk belong to it). Cancellation returns an explicit interrupted/cancelled
   state, never a partial final answer.
+- Plugin edits are overwrite-only and must be bounds-validated by the host before
+  touching the document. Plugins are out-of-process (JSON over stdin/stdout) and
+  isolated from GTK/document state; a broken plugin must not corrupt the document.
 - Target GTK 4.0 APIs only (Ubuntu 22.04 ships GTK 4.6); no 4.12+ conveniences.
 - Avoid new dependencies. Core uses `memchr`, `memmap2`, `rayon`, `libc`.
 
@@ -137,14 +148,15 @@ to reproduce.
 These are requested features, not implemented. Add tests and update this list
 when one lands.
 
-1. Plugin Support
+(none currently listed)
 
 ## Deferred / out of scope (do not add silently)
 
 - Save As (deferred to v2; Save replaces only the file opened for editing).
 - Insert/delete/resize that changes file size (overwrite only).
 - Block devices, diff/compare, disassembly, carving.
-- Plugin execution and the plugin API (v2).
+- Wasm/WIT plugin runtime and OS-level plugin sandboxing (v2). The v1 plugin
+  system is out-of-process JSON-over-stdio with host-validated edits; no Wasmtime.
 - ARM64 or older-GTK4 distro claims without CI/hardware evidence.
 
 ## Keeping this file and the plan current

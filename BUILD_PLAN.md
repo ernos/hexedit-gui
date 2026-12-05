@@ -3,7 +3,7 @@
 **Working title:** HexForge (placeholder)  
 **Status:** architecture / performance spike  
 **Date:** 2026-12-05  
-**M0 support contract (confirmed by the user):** Rust + GTK4 (gtk4-rs), x86_64 only; system-linked GTK4 targets Ubuntu 22.04+, Debian 12+, RHEL 9+, and current Fedora. v1 supports regular files only, with a tested target up to 512 MiB, and in-place overwrite only (no insert/delete). Plugins are deferred to v2; plugin API and installation policy remain open. The initial glibc 2.28+ aspiration is dropped for the system-linked GTK4 target; build against glibc 2.34 or older and test the resulting symbol floor.
+**M0 support contract (confirmed by the user):** Rust + GTK4 (gtk4-rs), x86_64 only; system-linked GTK4 targets Ubuntu 22.04+, Debian 12+, RHEL 9+, and current Fedora. v1 supports regular files only, with a tested target up to 512 MiB, and in-place overwrite only (no insert/delete). A v1 out-of-process plugin system (JSON-over-stdio, host-validated edits) is implemented; Wasm/WIT runtime and OS-level plugin sandboxing remain v2. The initial glibc 2.28+ aspiration is dropped for the system-linked GTK4 target; build against glibc 2.34 or older and test the resulting symbol floor.
 
 ---
 
@@ -222,14 +222,16 @@ This is the **release verification matrix**, not a claim that those distro tests
 
 **Gate:** exact offset/wrap semantics are documented in code and covered by unit tests; result-list navigation is covered by state/unit tests. UI-responsive-during-256-MiB-scan is not benchmarked on target hardware in this environment.
 
-### M5 — Plugin host and example (v2, after v1)
+### M5 — Plugin host and example (v1 foundation implemented; Wasm/WIT remains v2)
 
-- Decide Component Model/WIT versus core-Wasm ABI using a measured guest data-copy/host-call spike; select a specific pinned Wasmtime release/LTS policy.
-- If WIT is selected, create a sample analyzer and a narrow read-only buffer resource; local plugin install is explicit.
-- Host worker pool, capability manifest, memory/epoch limits, cancellation/timeouts.
-- Test traps, infinite loops, oversized output, invalid patches, unsupported API versions, and disable/recovery behavior.
+- Implemented (v1): out-of-process plugin host in `crates/hexgtk/src/plugin.rs`. Plugins are discovered from `$XDG_DATA_HOME/hexforge/plugins/<id>/plugin.toml` (or `~/.local/share/...`), `./plugins/*/plugin.toml`, and `HEXFORGE_PLUGIN_PATH`. Manifest is a small TOML subset (id/name/version/description/command/args/capabilities); no new Rust dependencies.
+- Protocol: line-delimited JSON over stdin/stdout (`hello`, `inspect`, `list_commands`, `invoke_command`, `transform_selection`, `analyze`, `get_annotations`, `set_annotation`, `shutdown`). Plugin calls run on worker threads; results are polled back with `glib::timeout_add_local`. Broken/timed-out plugins are reset and cannot block GTK.
+- Host capabilities exposed: inspector fields, command invocation (can return message/edits/annotations/bookmarks), selection transform (same-length overwrite bytes), range/file analysis, and annotation/comment column rendering. Plugin edit proposals are host-validated (edit mode, bounds, overwrite-only).
+- GUI: Settings has a Plugins tab listing discovered plugins with enable/disable persisted to `settings.conf` (`disabled_plugins=...`). Tools menu exposes Plugin Commands / Transform Selection (Plugin) / Analyze with Plugin. `;` opens a comment dialog for the caret when an annotation plugin is enabled.
+- Example plugins in `plugins/`: `comments` (annotation column + set/delete/clear/list commands, sidecar `.hexforge-comments.json` storage) and `xor` (transform/command/inspect demo).
+- Remaining v2 work: decide Component Model/WIT versus core-Wasm ABI, Wasmtime runtime/pinning, OS-level capability sandboxing, install/signing policy, and resource limits beyond process isolation/timeouts.
 
-**Gate:** plugin cannot access filesystem/network unless a host capability is explicitly granted; malicious modules cannot block GTK or corrupt document state.
+**Gate (v1):** plugin work runs off the GTK thread; host validates edits/bounds; a broken plugin cannot corrupt document state (process-isolated). OS-level filesystem/network sandboxing is not enforced by the host in v1 (deferred to Wasm/WIT v2).
 
 ### M6 — Ship (3–5 days)
 

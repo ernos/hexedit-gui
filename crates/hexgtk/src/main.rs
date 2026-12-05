@@ -1,3 +1,4 @@
+mod plugin;
 mod ui;
 
 use std::path::PathBuf;

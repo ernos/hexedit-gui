@@ -16,6 +16,9 @@ use gtk::{
 };
 use hexcore::{ByteSource, EditableDocument, SearchEngine};
 
+ use crate::plugin;
+use crate::plugin::{PluginAnnotation, PluginCommandContext, PluginHandle, PluginInvocationResult, PluginManager, PluginSettings};
+
 const BYTES_PER_ROW: usize = 16;
 const ROW_HEIGHT: f32 = 20.0;
 const GUTTER_WIDTH: f32 = 92.0;
@@ -29,6 +32,7 @@ const SEARCH_RESULT_CAP: usize = 4096;
 struct AppSettings {
     backup_on_save: bool,
     edit_mode_by_default: bool,
+    disabled_plugins: Vec<String>,
 }
 
 impl AppSettings {
@@ -55,10 +59,20 @@ impl AppSettings {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
             };
-            let value = matches!(value.trim(), "1" | "true" | "yes" | "on");
-            match key.trim() {
-                "backup_on_save" => settings.backup_on_save = value,
-                "edit_mode_by_default" => settings.edit_mode_by_default = value,
+            let key = key.trim();
+            let raw = value.trim();
+            match key {
+                "backup_on_save" => settings.backup_on_save = matches!(raw, "1" | "true" | "yes" | "on"),
+                "edit_mode_by_default" => settings.edit_mode_by_default = matches!(raw, "1" | "true" | "yes" | "on"),
+                "disabled_plugins" => {
+                    settings.disabled_plugins = raw
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    settings.disabled_plugins.sort();
+                    settings.disabled_plugins.dedup();
+                }
                 _ => {}
             }
         }
@@ -73,8 +87,10 @@ impl AppSettings {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let text = format!(
-            "backup_on_save={}\nedit_mode_by_default={}\n",
-            self.backup_on_save, self.edit_mode_by_default
+            "backup_on_save={}\nedit_mode_by_default={}\ndisabled_plugins={}\n",
+            self.backup_on_save,
+            self.edit_mode_by_default,
+            self.disabled_plugins.join(",")
         );
         std::fs::write(path, text).map_err(|e| e.to_string())
     }
@@ -99,6 +115,7 @@ const KEYBINDINGS: &[(&str, &str)] = &[
     ("Esc", "Clear selection/highlight"),
     ("Hex digits (Edit Mode, hex pane)", "Overwrite nibble"),
     ("Printable ASCII (Edit Mode, ASCII pane)", "Overwrite byte"),
+    ("; (semicolon)", "Add/edit comment at caret (when Comments plugin enabled)"),
 ];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -169,6 +186,11 @@ struct DocumentState {
     bookmarks: Vec<u64>,
     inspector_label: Option<Label>,
     bookmarks_label: Option<Label>,
+    plugin_manager: PluginManager,
+    plugin_annotations: std::collections::BTreeMap<u64, String>,
+    plugin_inspector_fields: Vec<plugin::InspectorField>,
+    plugin_annotation_generation: u64,
+    plugin_inspector_generation: u64,
     worker_generation: u64,
     cancel: Option<Arc<AtomicBool>>,
 }
@@ -177,6 +199,10 @@ impl AppState {
     pub fn new() -> Self {
         let settings = AppSettings::load();
         let edit_mode = settings.edit_mode_by_default;
+        let plugin_settings = PluginSettings {
+            disabled: settings.disabled_plugins.clone(),
+        };
+        let plugin_manager = PluginManager::discover(&plugin_settings);
         Self {
             inner: Rc::new(RefCell::new(DocumentState {
                 document: None,
@@ -211,6 +237,11 @@ impl AppState {
                 bookmarks: Vec::new(),
                 inspector_label: None,
                 bookmarks_label: None,
+                plugin_manager,
+                plugin_annotations: std::collections::BTreeMap::new(),
+                plugin_inspector_fields: Vec::new(),
+                plugin_annotation_generation: 0,
+                plugin_inspector_generation: 0,
                 worker_generation: 0,
                 cancel: None,
             })),
@@ -392,6 +423,8 @@ impl AppState {
             state.search_result_index = 0;
             state.search_results_query = None;
             state.bookmarks.clear();
+            state.plugin_annotations.clear();
+            state.plugin_inspector_fields.clear();
             state.worker_generation = state.worker_generation.wrapping_add(1);
             if let Some(adjustment) = &state.adjustment {
                 let page = state.visible_rows.max(1) as f64;
@@ -408,6 +441,7 @@ impl AppState {
         grid.queue_draw();
         self.refresh_inspector();
         self.refresh_result_label();
+        self.refresh_plugin_annotations(grid);
         Ok(())
     }
 
@@ -434,6 +468,7 @@ impl AppState {
         drop(state);
         grid.queue_draw();
         self.refresh_inspector();
+        self.refresh_plugin_annotations(grid);
     }
 
     fn cancel_search(&self) {
@@ -652,12 +687,22 @@ fn reveal_offset(state: &mut DocumentState, offset: u64) {
 /// up values set by the user dragging the scrollbar and may skip while borrowed.
 fn connect_scroll_adjustment(state: &AppState, adjustment: &gtk::Adjustment, grid: &HexGrid) {
     let inner = state.inner.clone();
+    let app = state.clone();
     let widget = grid.widget.clone();
+    let grid_clone = grid.clone();
     adjustment.connect_value_changed(move |adjustment| {
-        if let Ok(mut state) = inner.try_borrow_mut() {
-            state.top_row = adjustment.value().max(0.0) as u64;
-        }
+        let changed = if let Ok(mut state) = inner.try_borrow_mut() {
+            let new_top = adjustment.value().max(0.0) as u64;
+            let changed = state.top_row != new_top;
+            state.top_row = new_top;
+            changed
+        } else {
+            false
+        };
         widget.queue_draw();
+        if changed {
+            app.refresh_plugin_annotations(&grid_clone);
+        }
     });
 }
 
@@ -988,7 +1033,11 @@ impl AppState {
     }
 
     fn refresh_inspector(&self) {
-        let (document, caret, file_len, inspector_label, bookmarks, bookmarks_label) = {
+        self.refresh_inspector_with_plugins();
+    }
+
+    fn refresh_inspector_with_plugins(&self) {
+        let (document, caret, file_len, inspector_label, bookmarks, bookmarks_label, plugin_fields, path, selection, plugins) = {
             let state = self.inner.borrow();
             (
                 state.document.clone(),
@@ -997,9 +1046,19 @@ impl AppState {
                 state.inspector_label.clone(),
                 state.bookmarks.clone(),
                 state.bookmarks_label.clone(),
+                state.plugin_inspector_fields.clone(),
+                state.path.clone(),
+                selection_range(&state),
+                state.plugin_manager.enabled_with_capability("inspect"),
             )
         };
-        let text = inspector_text(document.as_ref(), caret, file_len);
+        let mut text = inspector_text(document.as_ref(), caret, file_len);
+        if !plugin_fields.is_empty() {
+            text.push_str("\n--- Plugin ---\n");
+            for field in &plugin_fields {
+                text.push_str(&format!("{}: {}\n", field.label, field.value));
+            }
+        }
         if let Some(label) = inspector_label {
             label.set_text(&text);
         }
@@ -1007,6 +1066,137 @@ impl AppState {
         if let Some(label) = bookmarks_label {
             label.set_text(&btext);
         }
+
+        if plugins.is_empty() || file_len == 0 {
+            let mut st = self.inner.borrow_mut();
+            if st.plugin_inspector_fields != plugin_fields && plugins.is_empty() {
+                // nothing
+            }
+            if plugins.is_empty() && !st.plugin_inspector_fields.is_empty() {
+                st.plugin_inspector_fields.clear();
+            }
+            return;
+        }
+
+        let generation = {
+            let mut st = self.inner.borrow_mut();
+            st.plugin_inspector_generation = st.plugin_inspector_generation.wrapping_add(1);
+            st.plugin_inspector_generation
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<plugin::InspectorField>, String>>();
+        thread::spawn(move || {
+            let mut out = Vec::new();
+            for p in plugins {
+                match p.inspect(path.as_deref(), caret, file_len, selection) {
+                    Ok(mut fields) => out.append(&mut fields),
+                    Err(err) => out.push(plugin::InspectorField {
+                        label: p.manifest.name.clone(),
+                        value: format!("error: {err}"),
+                    }),
+                }
+            }
+            let _ = tx.send(Ok(out));
+        });
+
+        let app = self.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
+            match rx.try_recv() {
+                Ok(Ok(fields)) => {
+                    let mut st = app.inner.borrow_mut();
+                    if st.plugin_inspector_generation != generation {
+                        return glib::ControlFlow::Break;
+                    }
+                    st.plugin_inspector_fields = fields;
+                    // Re-render inspector with new plugin fields without spawning another fetch.
+                    let text = inspector_text(st.document.as_ref(), st.caret, st.file_len);
+                    let mut full = text;
+                    if !st.plugin_inspector_fields.is_empty() {
+                        full.push_str("\n--- Plugin ---\n");
+                        for field in &st.plugin_inspector_fields {
+                            full.push_str(&format!("{}: {}\n", field.label, field.value));
+                        }
+                    }
+                    if let Some(label) = &st.inspector_label {
+                        label.set_text(&full);
+                    }
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(_)) => glib::ControlFlow::Break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            }
+        });
+    }
+
+    fn refresh_plugin_annotations(&self, grid: &HexGrid) {
+        let (path, top_row, visible_rows, file_len, plugins) = {
+            let state = self.inner.borrow();
+            (
+                state.path.clone(),
+                state.top_row,
+                state.visible_rows,
+                state.file_len,
+                state.plugin_manager.enabled_with_capability("annotations"),
+            )
+        };
+        if plugins.is_empty() || file_len == 0 {
+            let mut st = self.inner.borrow_mut();
+            if !st.plugin_annotations.is_empty() {
+                st.plugin_annotations.clear();
+                drop(st);
+                grid.queue_draw();
+            }
+            return;
+        }
+        let start = top_row.saturating_mul(BYTES_PER_ROW as u64);
+        let end = top_row
+            .saturating_add(visible_rows.saturating_add(4))
+            .saturating_mul(BYTES_PER_ROW as u64)
+            .min(file_len.saturating_sub(1));
+        let generation = {
+            let mut st = self.inner.borrow_mut();
+            st.plugin_annotation_generation = st.plugin_annotation_generation.wrapping_add(1);
+            st.plugin_annotation_generation
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<PluginAnnotation>, String>>();
+        thread::spawn(move || {
+            let mut out = Vec::new();
+            for p in plugins {
+                match p.get_annotations(path.as_deref(), start, end) {
+                    Ok(mut anns) => out.append(&mut anns),
+                    Err(_) => {
+                        // ignore annotation fetch errors for rendering; inspector shows errors.
+                    }
+                }
+            }
+            let _ = tx.send(Ok(out));
+        });
+        let app = self.clone();
+        let grid = grid.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
+            match rx.try_recv() {
+                Ok(Ok(annotations)) => {
+                    let mut st = app.inner.borrow_mut();
+                    if st.plugin_annotation_generation != generation {
+                        return glib::ControlFlow::Break;
+                    }
+                    // Merge: keep annotations outside the refreshed range, replace inside.
+                    st.plugin_annotations.retain(|k, _| *k < start || *k > end);
+                    for ann in annotations {
+                        let comment = if !ann.comment.is_empty() { ann.comment } else { ann.label };
+                        if !comment.is_empty() {
+                            st.plugin_annotations.insert(ann.offset, comment);
+                        }
+                    }
+                    drop(st);
+                    grid.queue_draw();
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(_)) => glib::ControlFlow::Break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            }
+        });
     }
 
     fn refresh_result_label(&self) {
@@ -1267,6 +1457,241 @@ impl AppState {
         let text = format_hex_bytes(&buf);
         widget.clipboard().set_text(&text);
         Ok(buf.len())
+    }
+
+    fn apply_plugin_invocation_result(&self, result: PluginInvocationResult, grid: &HexGrid) -> Result<String, String> {
+        let mut message = result.message.clone();
+        if !result.edits.is_empty() {
+            let changed = self.apply_plugin_edits(&result.edits, grid)?;
+            message = format!("{message} ({changed} byte(s) changed)");
+        }
+        {
+            let mut st = self.inner.borrow_mut();
+            for bm in &result.bookmarks {
+                if !st.bookmarks.contains(bm) {
+                    st.bookmarks.push(*bm);
+                }
+            }
+            st.bookmarks.sort();
+            st.bookmarks.dedup();
+            for ann in &result.annotations {
+                let comment = if !ann.comment.is_empty() { ann.comment.clone() } else { ann.label.clone() };
+                if !comment.is_empty() {
+                    st.plugin_annotations.insert(ann.offset, comment);
+                }
+            }
+        }
+        self.refresh_inspector();
+        if self.inner.borrow().plugin_manager.has_enabled_annotation_plugin() {
+            self.refresh_plugin_annotations(grid);
+        }
+        grid.queue_draw();
+        Ok(message)
+    }
+
+    fn run_plugin_command(&self, plugin: PluginHandle, command_id: String, arg: Option<String>, grid: &HexGrid) {
+        let (path, caret, file_len, selection, selection_bytes) = {
+            let st = self.inner.borrow();
+            let sel = selection_range(&st);
+            let bytes = sel.and_then(|(a, b)| {
+                let len = (b - a + 1) as usize;
+                let doc = st.document.clone()?;
+                let mut buf = vec![0u8; len];
+                let d = doc.lock().ok()?;
+                let n = d.read_at(a, &mut buf).ok()?;
+                buf.truncate(n);
+                Some(buf)
+            });
+            (st.path.clone(), st.caret, st.file_len, sel, bytes)
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<Result<PluginInvocationResult, String>>();
+        thread::spawn(move || {
+            let r = plugin.invoke_command(PluginCommandContext {
+                command: &command_id,
+                file: path.as_deref(),
+                offset: caret,
+                file_len,
+                selection,
+                selection_bytes: selection_bytes.as_deref(),
+                arg: arg.as_deref(),
+            });
+            let _ = tx.send(r);
+        });
+        let app = self.clone();
+        let grid = grid.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
+            match rx.try_recv() {
+                Ok(Ok(result)) => {
+                    match app.apply_plugin_invocation_result(result, &grid) {
+                        Ok(msg) => { let st = app.inner.borrow(); set_status(&st, &msg); }
+                        Err(err) => { let st = app.inner.borrow(); set_status(&st, &format!("Plugin command failed: {err}")); }
+                    }
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    let st = app.inner.borrow();
+                    set_status(&st, &format!("Plugin command failed: {err}"));
+                    glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            }
+        });
+    }
+
+    fn run_plugin_transform(&self, plugin: PluginHandle, grid: &HexGrid) {
+        let (path, selection, bytes) = {
+            let st = self.inner.borrow();
+            let sel = selection_range(&st).or_else(|| {
+                if st.file_len > 0 { Some((st.caret, st.caret)) } else { None }
+            });
+            let Some((a, b)) = sel else {
+                set_status(&st, "Open a file and select bytes to transform");
+                return;
+            };
+            let len = (b - a + 1) as usize;
+            let doc = match st.document.clone() {
+                Some(d) => d,
+                None => { set_status(&st, "Open a file first"); return; }
+            };
+            let mut buf = vec![0u8; len];
+            let n = match doc.lock().ok().and_then(|d| d.read_at(a, &mut buf).ok()) {
+                Some(n) => n,
+                None => { set_status(&st, "Failed to read selection"); return; }
+            };
+            buf.truncate(n);
+            (st.path.clone(), (a, b), buf)
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
+        let offset = selection.0;
+        thread::spawn(move || {
+            let r = plugin.transform_selection(path.as_deref(), offset, &bytes);
+            let _ = tx.send(r);
+        });
+        let app = self.clone();
+        let grid = grid.clone();
+        let expected_len = (selection.1 - selection.0 + 1) as usize;
+        glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
+            match rx.try_recv() {
+                Ok(Ok(new_bytes)) => {
+                    if new_bytes.len() != expected_len {
+                        let st = app.inner.borrow();
+                        set_status(&st, &format!("Transform failed: expected {} bytes, got {}", expected_len, new_bytes.len()));
+                        return glib::ControlFlow::Break;
+                    }
+                    let edits = vec![plugin::PluginEdit { offset: selection.0, bytes: new_bytes }];
+                    match app.apply_plugin_edits(&edits, &grid) {
+                        Ok(changed) => { let st = app.inner.borrow(); set_status(&st, &format!("Transform applied ({} byte(s) changed)", changed)); }
+                        Err(err) => { let st = app.inner.borrow(); set_status(&st, &format!("Transform failed: {err}")); }
+                    }
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    let st = app.inner.borrow();
+                    set_status(&st, &format!("Transform failed: {err}"));
+                    glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            }
+        });
+    }
+
+    fn run_plugin_analyze(&self, plugin: PluginHandle, grid: &HexGrid) {
+        let (path, file_len, offset, length) = {
+            let st = self.inner.borrow();
+            let (offset, length) = if let Some((a, b)) = selection_range(&st) {
+                (a, b - a + 1)
+            } else {
+                (0, st.file_len)
+            };
+            (st.path.clone(), st.file_len, offset, length)
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<Result<plugin::PluginAnalyzeResult, String>>();
+        thread::spawn(move || {
+            let r = plugin.analyze(path.as_deref(), file_len, offset, length);
+            let _ = tx.send(r);
+        });
+        let app = self.clone();
+        let grid = grid.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
+            match rx.try_recv() {
+                Ok(Ok(result)) => {
+                    {
+                        let mut st = app.inner.borrow_mut();
+                        for bm in &result.bookmarks {
+                            if !st.bookmarks.contains(bm) {
+                                st.bookmarks.push(*bm);
+                            }
+                        }
+                        st.bookmarks.sort();
+                        st.bookmarks.dedup();
+                        for ann in &result.annotations {
+                            let comment = if !ann.comment.is_empty() { ann.comment.clone() } else { ann.label.clone() };
+                            if !comment.is_empty() {
+                                st.plugin_annotations.insert(ann.offset, comment);
+                            }
+                        }
+                        set_status(&st, &result.message);
+                    }
+                    app.refresh_inspector();
+                    app.refresh_plugin_annotations(&grid);
+                    grid.queue_draw();
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    let st = app.inner.borrow();
+                    set_status(&st, &format!("Analyze failed: {err}"));
+                    glib::ControlFlow::Break
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            }
+        });
+    }
+
+    fn apply_plugin_edits(&self, edits: &[plugin::PluginEdit], grid: &HexGrid) -> Result<usize, String> {
+        let state = self.inner.borrow_mut();
+        if !state.edit_mode {
+            return Err("View mode: enable Edit Mode to apply plugin edits".into());
+        }
+        let document = state.document.clone().ok_or("Open a file first")?;
+        let file_len = state.file_len;
+        if file_len == 0 {
+            return Err("Open a file first".into());
+        }
+        let mut total = 0usize;
+        let mut doc = document.lock().map_err(|_| "Document lock poisoned".to_string())?;
+        for edit in edits {
+            if edit.bytes.is_empty() {
+                continue;
+            }
+            let end = edit.offset.checked_add(edit.bytes.len() as u64).ok_or("Edit offset overflow")?;
+            if end > file_len {
+                return Err(format!(
+                    "Plugin edit out of range: 0x{:X}..0x{:X} (file len 0x{:X})",
+                    edit.offset,
+                    end - 1,
+                    file_len
+                ));
+            }
+            for (i, &new_byte) in edit.bytes.iter().enumerate() {
+                let offset = edit.offset + i as u64;
+                let before = doc.read_byte(offset).map_err(|e| e.to_string())?;
+                if before != new_byte {
+                    doc.apply_edit(offset, before, new_byte).map_err(|e| e.to_string())?;
+                    total += 1;
+                }
+            }
+        }
+        drop(doc);
+        AppState::update_edit_actions(&state);
+        set_status(&state, &format!("Applied plugin edits: {} byte(s) changed", total));
+        drop(state);
+        grid.queue_draw();
+        self.refresh_inspector();
+        self.refresh_plugin_annotations(grid);
+        Ok(total)
     }
 
     fn paste_hex_overwrite(&self, text: &str, grid: &HexGrid) -> Result<usize, String> {
@@ -1851,6 +2276,9 @@ pub fn build_main_window_with_path(
 
     let tools_menu = gio::Menu::new();
     tools_menu.append(Some("Count Matches"), Some("win.count"));
+    tools_menu.append(Some("Plugin Commands…"), Some("win.plugin-commands"));
+    tools_menu.append(Some("Transform Selection (Plugin)…"), Some("win.plugin-transform"));
+    tools_menu.append(Some("Analyze with Plugin…"), Some("win.plugin-analyze"));
     tools_menu.append(Some("Settings…"), Some("win.settings"));
     menu_model.append_submenu(Some("Tools"), &tools_menu);
 
@@ -2072,6 +2500,33 @@ pub fn build_main_window_with_path(
     });
     window.add_action(&act_settings);
 
+    let act_plugin_commands = gio::SimpleAction::new("plugin-commands", None);
+    let w = window.clone();
+    let s = app_state.clone();
+    let g = grid.clone();
+    act_plugin_commands.connect_activate(move |_, _| {
+        show_plugin_commands_dialog(&w, s.clone(), g.clone());
+    });
+    window.add_action(&act_plugin_commands);
+
+    let act_plugin_transform = gio::SimpleAction::new("plugin-transform", None);
+    let w = window.clone();
+    let s = app_state.clone();
+    let g = grid.clone();
+    act_plugin_transform.connect_activate(move |_, _| {
+        show_plugin_transform_dialog(&w, s.clone(), g.clone());
+    });
+    window.add_action(&act_plugin_transform);
+
+    let act_plugin_analyze = gio::SimpleAction::new("plugin-analyze", None);
+    let w = window.clone();
+    let s = app_state.clone();
+    let g = grid.clone();
+    act_plugin_analyze.connect_activate(move |_, _| {
+        show_plugin_analyze_dialog(&w, s.clone(), g.clone());
+    });
+    window.add_action(&act_plugin_analyze);
+
     // Copy/Paste actions on the grid widget so right-click menu and shortcuts resolve.
     let act_copy = gio::SimpleAction::new("copy", None);
     let s = app_state.clone();
@@ -2139,6 +2594,319 @@ pub fn build_main_window_with_path(
     root.upcast()
 }
 
+fn show_plugin_commands_dialog(window: &ApplicationWindow, app_state: AppState, grid: HexGrid) {
+    let plugins = app_state.inner.borrow().plugin_manager.enabled_with_capability("commands");
+    if plugins.is_empty() {
+        let st = app_state.inner.borrow();
+        set_status(&st, "No command-capable plugin enabled");
+        return;
+    }
+    let dialog = gtk::Dialog::builder()
+        .transient_for(window)
+        .modal(true)
+        .title("Plugin Commands")
+        .build();
+    dialog.add_button("Close", ResponseType::Close);
+    dialog.add_button("Run", ResponseType::Ok);
+    dialog.set_default_width(520);
+    let content = dialog.content_area();
+    content.set_spacing(8);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+    content.set_margin_start(12);
+    content.set_margin_end(12);
+
+    let info = Label::new(Some("Select a plugin command. The command receives the current file, caret, and selection."));
+    info.set_halign(Align::Start);
+    info.set_wrap(true);
+    content.append(&info);
+
+    let combo = gtk::ComboBoxText::new();
+    content.append(&combo);
+
+    let arg_label = Label::new(Some("Argument (optional, passed as `arg`):"));
+    arg_label.set_halign(Align::Start);
+    content.append(&arg_label);
+    let arg_entry = Entry::builder().placeholder_text("argument").build();
+    content.append(&arg_entry);
+
+    let status_label = Label::new(Some("Loading commands…"));
+    status_label.set_halign(Align::Start);
+    status_label.add_css_class("dim-label");
+    content.append(&status_label);
+
+    // Load commands async.
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<(PluginHandle, plugin::PluginCommandInfo)>>();
+    let plugins_for_thread = plugins.clone();
+    thread::spawn(move || {
+        let mut items = Vec::new();
+        for p in plugins_for_thread {
+            match p.list_commands() {
+                Ok(cmds) => {
+                    for c in cmds {
+                        items.push((p.clone(), c));
+                    }
+                }
+                Err(_) => {
+                    // Fallback: expose a generic invoke entry.
+                    items.push((p.clone(), plugin::PluginCommandInfo {
+                        id: "default".to_string(),
+                        name: format!("{} (default)", p.manifest.name),
+                        description: "Invoke plugin default command".to_string(),
+                    }));
+                }
+            }
+        }
+        let _ = tx.send(items);
+    });
+
+    let combo_clone = combo.clone();
+    let status_clone = status_label.clone();
+    let items_cell: Rc<RefCell<Vec<(PluginHandle, plugin::PluginCommandInfo)>>> = Rc::new(RefCell::new(Vec::new()));
+    let items_for_poll = items_cell.clone();
+    glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
+        match rx.try_recv() {
+            Ok(items) => {
+                if items.is_empty() {
+                    status_clone.set_text("No commands reported by enabled plugins.");
+                } else {
+                    for (p, cmd) in &items {
+                        let label = format!("{} — {} ({})", p.manifest.name, cmd.name, cmd.id);
+                        combo_clone.append_text(&label);
+                    }
+                    combo_clone.set_active(Some(0));
+                    status_clone.set_text(&format!("{} command(s) available.", items.len()));
+                }
+                *items_for_poll.borrow_mut() = items;
+                glib::ControlFlow::Break
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                status_clone.set_text("Failed to load plugin commands.");
+                glib::ControlFlow::Break
+            }
+        }
+    });
+
+    let app = app_state.clone();
+    let grid_clone = grid.clone();
+    let items_for_run = items_cell.clone();
+    dialog.connect_response(move |d, response| {
+        if response == ResponseType::Ok {
+            let idx = combo.active().map(|i| i as usize);
+            let arg = {
+                let t = arg_entry.text().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            };
+            if let Some(idx) = idx {
+                let items = items_for_run.borrow();
+                if let Some((plugin, cmd)) = items.get(idx) {
+                    app.run_plugin_command(plugin.clone(), cmd.id.clone(), arg, &grid_clone);
+                }
+            }
+        }
+        d.close();
+    });
+    dialog.present();
+}
+
+fn show_plugin_transform_dialog(window: &ApplicationWindow, app_state: AppState, grid: HexGrid) {
+    let plugins = app_state.inner.borrow().plugin_manager.enabled_with_capability("transform");
+    if plugins.is_empty() {
+        let st = app_state.inner.borrow();
+        set_status(&st, "No transform-capable plugin enabled");
+        return;
+    }
+    let dialog = gtk::Dialog::builder()
+        .transient_for(window)
+        .modal(true)
+        .title("Transform Selection (Plugin)")
+        .build();
+    dialog.add_button("Cancel", ResponseType::Cancel);
+    dialog.add_button("Run", ResponseType::Ok);
+    dialog.set_default_width(460);
+    let content = dialog.content_area();
+    content.set_spacing(8);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+    content.set_margin_start(12);
+    content.set_margin_end(12);
+    let info = Label::new(Some("Select a plugin to transform the current selection (or caret byte). The plugin returns replacement bytes of the same length."));
+    info.set_halign(Align::Start);
+    info.set_wrap(true);
+    content.append(&info);
+    let combo = gtk::ComboBoxText::new();
+    for p in &plugins {
+        combo.append_text(&format!("{} ({})", p.manifest.name, p.manifest.id));
+    }
+    combo.set_active(Some(0));
+    content.append(&combo);
+
+    let app = app_state.clone();
+    dialog.connect_response(move |d, response| {
+        if response == ResponseType::Ok {
+            if let Some(idx) = combo.active().map(|i| i as usize) {
+                if let Some(plugin) = plugins.get(idx) {
+                    app.run_plugin_transform(plugin.clone(), &grid);
+                }
+            }
+        }
+        d.close();
+    });
+    dialog.present();
+}
+
+fn show_plugin_analyze_dialog(window: &ApplicationWindow, app_state: AppState, grid: HexGrid) {
+    let plugins = app_state.inner.borrow().plugin_manager.enabled_with_capability("analyze");
+    if plugins.is_empty() {
+        let st = app_state.inner.borrow();
+        set_status(&st, "No analyzer-capable plugin enabled");
+        return;
+    }
+    let dialog = gtk::Dialog::builder()
+        .transient_for(window)
+        .modal(true)
+        .title("Analyze with Plugin")
+        .build();
+    dialog.add_button("Cancel", ResponseType::Cancel);
+    dialog.add_button("Run", ResponseType::Ok);
+    dialog.set_default_width(460);
+    let content = dialog.content_area();
+    content.set_spacing(8);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+    content.set_margin_start(12);
+    content.set_margin_end(12);
+    let info = Label::new(Some("Select a plugin to analyze the current selection (or the whole file). Results may add annotations/bookmarks."));
+    info.set_halign(Align::Start);
+    info.set_wrap(true);
+    content.append(&info);
+    let combo = gtk::ComboBoxText::new();
+    for p in &plugins {
+        combo.append_text(&format!("{} ({})", p.manifest.name, p.manifest.id));
+    }
+    combo.set_active(Some(0));
+    content.append(&combo);
+
+    let app = app_state.clone();
+    dialog.connect_response(move |d, response| {
+        if response == ResponseType::Ok {
+            if let Some(idx) = combo.active().map(|i| i as usize) {
+                if let Some(plugin) = plugins.get(idx) {
+                    app.run_plugin_analyze(plugin.clone(), &grid);
+                }
+            }
+        }
+        d.close();
+    });
+    dialog.present();
+}
+
+fn prompt_set_comment(window: &ApplicationWindow, app_state: AppState, grid: HexGrid) {
+    let (caret, file_len, has_plugin, existing, path, plugins) = {
+        let state = app_state.inner.borrow();
+        (
+            state.caret,
+            state.file_len,
+            state.plugin_manager.has_enabled_annotation_plugin(),
+            state.plugin_annotations.get(&state.caret).cloned().unwrap_or_default(),
+            state.path.clone(),
+            state.plugin_manager.enabled_with_capability("annotations"),
+        )
+    };
+    if file_len == 0 {
+        let state = app_state.inner.borrow();
+        set_status(&state, "Open a file before adding comments");
+        return;
+    }
+    if !has_plugin || plugins.is_empty() {
+        let state = app_state.inner.borrow();
+        set_status(&state, "No annotation plugin enabled (enable Comments plugin in Settings → Plugins)");
+        return;
+    }
+
+    let dialog = gtk::Dialog::builder()
+        .transient_for(window)
+        .modal(true)
+        .title("Set Comment")
+        .build();
+    dialog.add_button("Cancel", ResponseType::Cancel);
+    dialog.add_button("Save", ResponseType::Ok);
+    dialog.set_default_response(ResponseType::Ok);
+    dialog.set_default_width(420);
+    let content = dialog.content_area();
+    content.set_spacing(8);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+    content.set_margin_start(12);
+    content.set_margin_end(12);
+    let label = Label::new(Some(&format!("Comment for offset 0x{caret:X} ({}):", caret)));
+    label.set_halign(Align::Start);
+    let entry = Entry::builder()
+        .text(&existing)
+        .placeholder_text("Comment text (empty to delete)")
+        .activates_default(true)
+        .build();
+    content.append(&label);
+    content.append(&entry);
+
+    let app = app_state.clone();
+    dialog.connect_response(move |d, response| {
+        if response == ResponseType::Ok {
+            let comment = entry.text().to_string();
+            let (tx, rx) = std::sync::mpsc::channel::<Result<PluginInvocationResult, String>>();
+            let plugins = plugins.clone();
+            let path = path.clone();
+            let comment_for_thread = comment.clone();
+            thread::spawn(move || {
+                let mut last = Err("no annotation plugin handled the request".to_string());
+                for p in plugins {
+                    last = p.set_annotation(path.as_deref(), caret, &comment_for_thread);
+                    if last.is_ok() {
+                        break;
+                    }
+                }
+                let _ = tx.send(last);
+            });
+            let app2 = app.clone();
+            let grid2 = grid.clone();
+            glib::timeout_add_local(std::time::Duration::from_millis(30), move || {
+                match rx.try_recv() {
+                    Ok(Ok(result)) => {
+                        {
+                            let mut st = app2.inner.borrow_mut();
+                            if comment.is_empty() {
+                                st.plugin_annotations.remove(&caret);
+                            } else {
+                                st.plugin_annotations.insert(caret, comment.clone());
+                            }
+                            set_status(&st, &if result.message.is_empty() {
+                                if comment.is_empty() { format!("Comment removed at 0x{caret:X}") }
+                                else { format!("Comment set at 0x{caret:X}") }
+                            } else {
+                                result.message.clone()
+                            });
+                        }
+                        grid2.queue_draw();
+                        app2.refresh_plugin_annotations(&grid2);
+                        app2.refresh_inspector();
+                        glib::ControlFlow::Break
+                    }
+                    Ok(Err(err)) => {
+                        let st = app2.inner.borrow();
+                        set_status(&st, &format!("Comment failed: {err}"));
+                        glib::ControlFlow::Break
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+                }
+            });
+        }
+        d.close();
+    });
+    dialog.present();
+}
+
 fn show_settings_dialog(window: &ApplicationWindow, app_state: AppState) {
     let dialog = gtk::Dialog::builder()
         .transient_for(window)
@@ -2146,7 +2914,8 @@ fn show_settings_dialog(window: &ApplicationWindow, app_state: AppState) {
         .title("Settings")
         .build();
     dialog.add_button("Close", ResponseType::Close);
-    dialog.set_default_width(520);
+    dialog.set_default_width(620);
+    dialog.set_default_height(460);
 
     let content = dialog.content_area();
     content.set_spacing(10);
@@ -2155,41 +2924,264 @@ fn show_settings_dialog(window: &ApplicationWindow, app_state: AppState) {
     content.set_margin_start(12);
     content.set_margin_end(12);
 
+    let notebook = gtk::Notebook::new();
+    notebook.set_vexpand(true);
+
+    // --- General tab ---
+    let general_box = GtkBox::new(Orientation::Vertical, 8);
+    general_box.set_margin_top(12);
+    general_box.set_margin_bottom(12);
+    general_box.set_margin_start(12);
+    general_box.set_margin_end(12);
+
     let settings = app_state.inner.borrow().settings.clone();
 
-    let general = Label::new(Some("General"));
-    general.set_halign(Align::Start);
-    general.add_css_class("heading");
-    content.append(&general);
+    let general_heading = Label::new(Some("General"));
+    general_heading.set_halign(Align::Start);
+    general_heading.add_css_class("heading");
+    general_box.append(&general_heading);
 
     let backup_check = gtk::CheckButton::with_label("Automatically copy a backup to .bak before saving");
     backup_check.set_active(settings.backup_on_save);
     let edit_default_check = gtk::CheckButton::with_label("Open with Edit Mode activated by default");
     edit_default_check.set_active(settings.edit_mode_by_default);
-    content.append(&backup_check);
-    content.append(&edit_default_check);
+    general_box.append(&backup_check);
+    general_box.append(&edit_default_check);
 
-    content.append(&Separator::new(Orientation::Horizontal));
-    let plugins_label = Label::new(Some("Plugins"));
-    plugins_label.set_halign(Align::Start);
-    plugins_label.add_css_class("heading");
-    content.append(&plugins_label);
+    let s_backup = app_state.clone();
+    backup_check.connect_toggled(move |check| {
+        let mut st = s_backup.inner.borrow_mut();
+        st.settings.backup_on_save = check.is_active();
+        let _ = st.settings.save();
+    });
+    let s_default = app_state.clone();
+    edit_default_check.connect_toggled(move |check| {
+        let mut st = s_default.inner.borrow_mut();
+        st.settings.edit_mode_by_default = check.is_active();
+        let _ = st.settings.save();
+    });
+
+    notebook.append_page(&general_box, Some(&Label::new(Some("General"))));
+
+    // --- Plugins tab ---
+    let plugins_box = GtkBox::new(Orientation::Vertical, 8);
+    plugins_box.set_margin_top(12);
+    plugins_box.set_margin_bottom(12);
+    plugins_box.set_margin_start(12);
+    plugins_box.set_margin_end(12);
+
+    let plugins_heading = Label::new(Some("Plugins"));
+    plugins_heading.set_halign(Align::Start);
+    plugins_heading.add_css_class("heading");
+    plugins_box.append(&plugins_heading);
+
+    let plugins_help = Label::new(Some(
+        "Plugins are discovered from $XDG_DATA_HOME/hexforge/plugins/<name>/plugin.toml (or ~/.local/share/hexforge/plugins),\n\
+         ./plugins/<name>/plugin.toml, and HEXFORGE_PLUGIN_PATH. Each plugin is an external command that speaks JSON over stdin/stdout.",
+    ));
+    plugins_help.set_halign(Align::Start);
+    plugins_help.set_xalign(0.0);
+    plugins_help.set_wrap(true);
+    plugins_help.add_css_class("dim-label");
+    plugins_box.append(&plugins_help);
+
     let plugins_list = gtk::ListBox::new();
     plugins_list.set_selection_mode(gtk::SelectionMode::None);
-    let plugins_empty = Label::new(Some("No plugins installed. (Plugin support is planned.)"));
-    plugins_empty.set_halign(Align::Start);
-    plugins_empty.set_margin_top(6);
-    plugins_empty.set_margin_bottom(6);
-    plugins_empty.set_margin_start(6);
-    plugins_empty.set_margin_end(6);
-    plugins_list.append(&plugins_empty);
-    content.append(&plugins_list);
+    plugins_list.set_vexpand(true);
 
-    content.append(&Separator::new(Orientation::Horizontal));
-    let keys_label = Label::new(Some("Keybindings"));
-    keys_label.set_halign(Align::Start);
-    keys_label.add_css_class("heading");
-    content.append(&keys_label);
+    let plugins_state = app_state.clone();
+    let plugins_list_clone = plugins_list.clone();
+    let rebuild_plugins = move || {
+        while let Some(child) = plugins_list_clone.first_child() {
+            plugins_list_clone.remove(&child);
+        }
+        let (plugins, disabled) = {
+            let st = plugins_state.inner.borrow();
+            (st.plugin_manager.plugins.clone(), st.settings.disabled_plugins.clone())
+        };
+        if plugins.is_empty() {
+            let empty = Label::new(Some(
+                "No plugins discovered.\n\nInstall a plugin directory containing plugin.toml, or place one under ./plugins/.",
+            ));
+            empty.set_halign(Align::Start);
+            empty.set_xalign(0.0);
+            empty.set_margin_top(8);
+            empty.set_margin_bottom(8);
+            empty.set_margin_start(8);
+            empty.set_margin_end(8);
+            plugins_list_clone.append(&empty);
+        } else {
+            for p in plugins {
+                let row = GtkBox::new(Orientation::Horizontal, 10);
+                row.set_margin_top(6);
+                row.set_margin_bottom(6);
+                row.set_margin_start(6);
+                row.set_margin_end(6);
+
+                let enabled = !disabled.iter().any(|d| d == &p.manifest.id);
+                let check = gtk::CheckButton::new();
+                check.set_active(enabled);
+                check.set_valign(Align::Start);
+
+                let text_box = GtkBox::new(Orientation::Vertical, 2);
+                let title = Label::new(Some(&format!("{} ({}) v{}", p.manifest.name, p.manifest.id, p.manifest.version)));
+                title.set_halign(Align::Start);
+                title.set_xalign(0.0);
+                title.add_css_class("heading");
+                let caps = if p.manifest.capabilities.is_empty() { "(no capabilities)".to_string() } else { p.manifest.capabilities.join(", ") };
+                let desc = format!(
+                    "{}\nCapabilities: {}\nPath: {}",
+                    if p.manifest.description.is_empty() { "(no description)" } else { &p.manifest.description },
+                    caps,
+                    p.manifest.manifest_path.display()
+                );
+                let detail = Label::new(Some(&desc));
+                detail.set_halign(Align::Start);
+                detail.set_xalign(0.0);
+                detail.set_wrap(true);
+                detail.add_css_class("dim-label");
+                text_box.append(&title);
+                text_box.append(&detail);
+                text_box.set_hexpand(true);
+
+                let s_toggle = plugins_state.clone();
+                let pid = p.manifest.id.clone();
+                check.connect_toggled(move |check| {
+                    let enabled = check.is_active();
+                    let mut st = s_toggle.inner.borrow_mut();
+                    st.plugin_manager.set_enabled(&pid, enabled);
+                    st.settings.disabled_plugins.retain(|d| d != &pid);
+                    if !enabled {
+                        st.settings.disabled_plugins.push(pid.clone());
+                        st.settings.disabled_plugins.sort();
+                        st.settings.disabled_plugins.dedup();
+                    }
+                    let _ = st.settings.save();
+                    // Clear cached plugin-derived view data; it will refresh on next use.
+                    st.plugin_annotations.clear();
+                    st.plugin_inspector_fields.clear();
+                });
+
+                row.append(&check);
+                row.append(&text_box);
+                plugins_list_clone.append(&row);
+            }
+        }
+    };
+    rebuild_plugins();
+
+    let plugins_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .min_content_height(260)
+        .child(&plugins_list)
+        .vexpand(true)
+        .build();
+    plugins_box.append(&plugins_scroll);
+
+    let reload_button = Button::with_label("Reload plugins");
+    reload_button.set_halign(Align::Start);
+    let s_reload = app_state.clone();
+    let rebuild_for_reload = {
+        let plugins_state = app_state.clone();
+        let plugins_list_clone = plugins_list.clone();
+        move || {
+            while let Some(child) = plugins_list_clone.first_child() {
+                plugins_list_clone.remove(&child);
+            }
+            let (plugins, disabled) = {
+                let st = plugins_state.inner.borrow();
+                (st.plugin_manager.plugins.clone(), st.settings.disabled_plugins.clone())
+            };
+            if plugins.is_empty() {
+                let empty = Label::new(Some("No plugins discovered.\n\nInstall a plugin directory containing plugin.toml, or place one under ./plugins/."));
+                empty.set_halign(Align::Start);
+                empty.set_xalign(0.0);
+                empty.set_margin_top(8);
+                empty.set_margin_bottom(8);
+                empty.set_margin_start(8);
+                empty.set_margin_end(8);
+                plugins_list_clone.append(&empty);
+            } else {
+                for p in plugins {
+                    let row = GtkBox::new(Orientation::Horizontal, 10);
+                    row.set_margin_top(6);
+                    row.set_margin_bottom(6);
+                    row.set_margin_start(6);
+                    row.set_margin_end(6);
+                    let enabled = !disabled.iter().any(|d| d == &p.manifest.id);
+                    let check = gtk::CheckButton::new();
+                    check.set_active(enabled);
+                    check.set_valign(Align::Start);
+                    let text_box = GtkBox::new(Orientation::Vertical, 2);
+                    let title = Label::new(Some(&format!("{} ({}) v{}", p.manifest.name, p.manifest.id, p.manifest.version)));
+                    title.set_halign(Align::Start);
+                    title.set_xalign(0.0);
+                    title.add_css_class("heading");
+                    let caps = if p.manifest.capabilities.is_empty() { "(no capabilities)".to_string() } else { p.manifest.capabilities.join(", ") };
+                    let desc = format!(
+                        "{}\nCapabilities: {}\nPath: {}",
+                        if p.manifest.description.is_empty() { "(no description)" } else { &p.manifest.description },
+                        caps,
+                        p.manifest.manifest_path.display()
+                    );
+                    let detail = Label::new(Some(&desc));
+                    detail.set_halign(Align::Start);
+                    detail.set_xalign(0.0);
+                    detail.set_wrap(true);
+                    detail.add_css_class("dim-label");
+                    text_box.append(&title);
+                    text_box.append(&detail);
+                    text_box.set_hexpand(true);
+                    let s_toggle = plugins_state.clone();
+                    let pid = p.manifest.id.clone();
+                    check.connect_toggled(move |check| {
+                        let enabled = check.is_active();
+                        let mut st = s_toggle.inner.borrow_mut();
+                        st.plugin_manager.set_enabled(&pid, enabled);
+                        st.settings.disabled_plugins.retain(|d| d != &pid);
+                        if !enabled {
+                            st.settings.disabled_plugins.push(pid.clone());
+                            st.settings.disabled_plugins.sort();
+                            st.settings.disabled_plugins.dedup();
+                        }
+                        let _ = st.settings.save();
+                        st.plugin_annotations.clear();
+                        st.plugin_inspector_fields.clear();
+                    });
+                    row.append(&check);
+                    row.append(&text_box);
+                    plugins_list_clone.append(&row);
+                }
+            }
+        }
+    };
+    reload_button.connect_clicked(move |_| {
+        {
+            let mut st = s_reload.inner.borrow_mut();
+            let plugin_settings = PluginSettings {
+                disabled: st.settings.disabled_plugins.clone(),
+            };
+            st.plugin_manager = PluginManager::discover(&plugin_settings);
+            st.plugin_annotations.clear();
+            st.plugin_inspector_fields.clear();
+        }
+        rebuild_for_reload();
+    });
+    plugins_box.append(&reload_button);
+
+    notebook.append_page(&plugins_box, Some(&Label::new(Some("Plugins"))));
+
+    // --- Keybindings tab ---
+    let keys_box = GtkBox::new(Orientation::Vertical, 8);
+    keys_box.set_margin_top(12);
+    keys_box.set_margin_bottom(12);
+    keys_box.set_margin_start(12);
+    keys_box.set_margin_end(12);
+    let keys_heading = Label::new(Some("Keybindings"));
+    keys_heading.set_halign(Align::Start);
+    keys_heading.add_css_class("heading");
+    keys_box.append(&keys_heading);
 
     let keys_list = gtk::ListBox::new();
     keys_list.set_selection_mode(gtk::SelectionMode::None);
@@ -2215,24 +3207,14 @@ fn show_settings_dialog(window: &ApplicationWindow, app_state: AppState) {
     let keys_scroll = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
         .vscrollbar_policy(PolicyType::Automatic)
-        .min_content_height(180)
+        .min_content_height(260)
         .child(&keys_list)
+        .vexpand(true)
         .build();
-    content.append(&keys_scroll);
+    keys_box.append(&keys_scroll);
+    notebook.append_page(&keys_box, Some(&Label::new(Some("Keybindings"))));
 
-    let s_backup = app_state.clone();
-    backup_check.connect_toggled(move |check| {
-        let mut st = s_backup.inner.borrow_mut();
-        st.settings.backup_on_save = check.is_active();
-        let _ = st.settings.save();
-    });
-
-    let s_default = app_state.clone();
-    edit_default_check.connect_toggled(move |check| {
-        let mut st = s_default.inner.borrow_mut();
-        st.settings.edit_mode_by_default = check.is_active();
-        let _ = st.settings.save();
-    });
+    content.append(&notebook);
 
     dialog.connect_response(|d, _| d.close());
     dialog.present();
@@ -2628,6 +3610,24 @@ mod imp {
                 if let Some(widget) = weak.upgrade() {
                     let state = widget.imp().app_state.borrow().as_ref().cloned();
                     if let Some(state) = state {
+                        if key == gtk::gdk::Key::semicolon
+                            && !mods.contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                            && !mods.contains(gtk::gdk::ModifierType::ALT_MASK)
+                        {
+                            let in_ascii_edit = {
+                                let st = state.inner.borrow();
+                                st.edit_mode && st.caret_pane == super::CaretPane::Ascii
+                            };
+                            if !in_ascii_edit {
+                                let grid = super::HexGrid { widget: widget.clone() };
+                                if let Some(root) = widget.root() {
+                                    if let Ok(window) = root.downcast::<gtk::ApplicationWindow>() {
+                                        super::prompt_set_comment(&window, state.clone(), grid);
+                                        return glib::Propagation::Stop;
+                                    }
+                                }
+                            }
+                        }
                         if super::handle_key(&state, &widget, key, mods) {
                             return glib::Propagation::Stop;
                         }
@@ -2860,7 +3860,13 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
     let x_hex = LEFT_PAD + GUTTER_WIDTH;
     let metrics = grid_metrics(widget);
     let x_ascii = x_hex + metrics.ascii_x();
-    let header = "Offset     00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F     ASCII";
+    let show_comments = state.plugin_manager.has_enabled_annotation_plugin() || !state.plugin_annotations.is_empty();
+    let x_comment = x_ascii + (BYTES_PER_ROW as f32) * metrics.char_width() + ASCII_GAP;
+    let header = if show_comments {
+        "Offset     00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F     ASCII            Comment"
+    } else {
+        "Offset     00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F     ASCII"
+    };
     offset_layout.set_text(header);
     snapshot.save();
     snapshot.translate(&gtk::graphene::Point::new(LEFT_PAD, TOP_PAD + ROW_HEIGHT));
@@ -2981,6 +3987,47 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
         snapshot.translate(&gtk::graphene::Point::new(x_ascii, y));
         snapshot.append_layout(&ascii_layout, &cell_color);
         snapshot.restore();
+
+        if show_comments {
+            let mut entries: Vec<(usize, String)> = Vec::new();
+            for col in 0..BYTES_PER_ROW {
+                let byte_off = offset + col as u64;
+                if byte_off >= file_len {
+                    break;
+                }
+                if let Some(comment) = state.plugin_annotations.get(&byte_off) {
+                    if !comment.is_empty() {
+                        entries.push((col, comment.clone()));
+                    }
+                }
+            }
+            if !entries.is_empty() {
+                let comment_text = if entries.len() == 1 {
+                    entries[0].1.clone()
+                } else {
+                    entries
+                        .iter()
+                        .map(|(c, t)| format!("{c:02X}:{t}"))
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                };
+                // Truncate to avoid absurdly wide rendering.
+                let max_chars = 80usize;
+                let truncated: String = comment_text.chars().take(max_chars).collect();
+                let comment_layout = widget.create_pango_layout(None);
+                comment_layout.set_font_description(Some(&font));
+                if truncated.chars().count() < comment_text.chars().count() {
+                    comment_layout.set_text(&format!("{truncated}…"));
+                } else {
+                    comment_layout.set_text(&truncated);
+                }
+                let comment_color = gtk::gdk::RGBA::new(0.55, 0.78, 0.55, 1.0);
+                snapshot.save();
+                snapshot.translate(&gtk::graphene::Point::new(x_comment, y));
+                snapshot.append_layout(&comment_layout, &comment_color);
+                snapshot.restore();
+            }
+        }
     }
     let _ = width;
 }
