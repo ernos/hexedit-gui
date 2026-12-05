@@ -136,17 +136,7 @@ to reproduce.
 These are requested features, not implemented. Add tests and update this list
 when one lands.
 
-1. **Search mode switch (HEX ↔ text):** let the user switch the search field
-   between hexadecimal bytes and a plain text string without retyping or knowing
-   the `ascii:` prefix.
-2. **Editable ASCII column:** select and edit the ASCII characters shown to the
-   right of the hex bytes, with the same edit/undo semantics as hex nibbles.
-3. **Multi-byte selection:** select a range by holding Shift (click and
-   arrow keys). `Ctrl+C` copies the selected bytes as hex; `Ctrl+V` pastes bytes
-   over the selection (overwrite, not insert). The same copy/paste actions must
-   be available from a right-click context menu.
-4. **Menu bar:** add `File`, `Edit`, `View`, `Tools`, `Help` menus and route the
-   existing actions through them.
+(None currently listed; add the next requested feature here before implementing it.)
 
 ## Deferred / out of scope (do not add silently)
 

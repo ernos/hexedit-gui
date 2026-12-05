@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::thread;
 
 use gdk::Key;
+use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
@@ -28,6 +29,18 @@ const SEARCH_RESULT_CAP: usize = 4096;
 enum SearchPattern {
     Bytes(Vec<Option<u8>>),
     Ascii(Vec<u8>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SearchMode {
+    Hex,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CaretPane {
+    Hex,
+    Ascii,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,6 +67,8 @@ struct DocumentState {
     top_row: u64,
     caret: u64,
     nibble_high: bool,
+    caret_pane: CaretPane,
+    selection_anchor: Option<u64>,
     highlighter: Option<u64>,
     adjustment: Option<gtk::Adjustment>,
     status: Option<Label>,
@@ -64,6 +79,7 @@ struct DocumentState {
     cancel_button: Option<Button>,
     wrap_check: Option<gtk::CheckButton>,
     search_entry: Option<Entry>,
+    search_mode_combo: Option<gtk::ComboBoxText>,
     history_combo: Option<gtk::ComboBoxText>,
     search_history: Vec<String>,
     search_results: Vec<u64>,
@@ -82,6 +98,8 @@ impl AppState {
                 top_row: 0,
                 caret: 0,
                 nibble_high: true,
+                caret_pane: CaretPane::Hex,
+                selection_anchor: None,
                 highlighter: None,
                 adjustment: None,
                 status: None,
@@ -92,6 +110,7 @@ impl AppState {
                 cancel_button: None,
                 wrap_check: None,
                 search_entry: None,
+                search_mode_combo: None,
                 history_combo: None,
                 search_history: Vec::new(),
                 search_results: Vec::new(),
@@ -808,6 +827,123 @@ fn set_status(state: &DocumentState, text: &str) {
     }
 }
 
+fn selection_range(state: &DocumentState) -> Option<(u64, u64)> {
+    let anchor = state.selection_anchor?;
+    let a = anchor.min(state.caret);
+    let b = anchor.max(state.caret);
+    Some((a, b))
+}
+
+fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_' && *c != ':' )
+        .collect();
+    let cleaned = cleaned
+        .strip_prefix("0x")
+        .or_else(|| cleaned.strip_prefix("0X"))
+        .unwrap_or(&cleaned)
+        .to_string();
+    if cleaned.is_empty() {
+        return Err("Clipboard does not contain hex bytes".into());
+    }
+    if cleaned.len() % 2 != 0 || !cleaned.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Clipboard does not contain valid hex bytes".into());
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    for pair in cleaned.as_bytes().chunks_exact(2) {
+        let pair = std::str::from_utf8(pair).map_err(|_| "Invalid hex bytes".to_string())?;
+        out.push(u8::from_str_radix(pair, 16).map_err(|_| "Invalid hex bytes".to_string())?);
+    }
+    Ok(out)
+}
+
+fn format_hex_bytes(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 3);
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 {
+            s.push(' ');
+        }
+        s.push_str(&format!("{b:02X}"));
+    }
+    s
+}
+
+impl AppState {
+    fn selection_or_caret(&self) -> Option<(u64, u64)> {
+        let state = self.inner.borrow();
+        if state.file_len == 0 {
+            return None;
+        }
+        Some(selection_range(&state).unwrap_or((state.caret, state.caret)))
+    }
+
+    fn copy_selection_to_clipboard(&self, widget: &HexGridWidget) -> Result<usize, String> {
+        let (start, end) = self.selection_or_caret().ok_or("Open a file first")?;
+        let len = (end - start + 1) as usize;
+        let mut buf = vec![0u8; len];
+        let state = self.inner.borrow();
+        let document = state.document.clone().ok_or("Open a file first")?;
+        drop(state);
+        let doc = document.lock().map_err(|_| "Document lock poisoned".to_string())?;
+        let read = doc.read_at(start, &mut buf).map_err(|e| e.to_string())?;
+        buf.truncate(read);
+        let text = format_hex_bytes(&buf);
+        widget.clipboard().set_text(&text);
+        Ok(buf.len())
+    }
+
+    fn paste_hex_overwrite(&self, text: &str, grid: &HexGrid) -> Result<usize, String> {
+        let bytes = parse_hex_bytes(text)?;
+        if bytes.is_empty() {
+            return Err("Clipboard does not contain hex bytes".into());
+        }
+        let mut state = self.inner.borrow_mut();
+        let document = state.document.clone().ok_or("Open a file first")?;
+        let file_len = state.file_len;
+        if file_len == 0 {
+            return Err("Open a file first".into());
+        }
+        let (start, _end) = selection_range(&state).unwrap_or((state.caret, state.caret));
+        if start >= file_len {
+            return Err("Offset out of range".into());
+        }
+        let max = (file_len - start) as usize;
+        let count = bytes.len().min(max);
+        if count == 0 {
+            return Err("Nothing to paste".into());
+        }
+        let mut doc = document.lock().map_err(|_| "Document lock poisoned".to_string())?;
+        for (i, &new_byte) in bytes.iter().take(count).enumerate() {
+            let offset = start + i as u64;
+            let before = doc.read_byte(offset).map_err(|e| e.to_string())?;
+            if before != new_byte {
+                doc.apply_edit(offset, before, new_byte).map_err(|e| e.to_string())?;
+            }
+        }
+        drop(doc);
+        state.selection_anchor = None;
+        state.caret = (start + count as u64 - 1).min(file_len - 1);
+        state.nibble_high = true;
+        AppState::update_edit_actions(&state);
+        let status = format!("Pasted {} byte(s) at 0x{start:X}", count);
+        set_status(&state, &status);
+        let row = state.caret / BYTES_PER_ROW as u64;
+        let page = page_rows(&state);
+        if row < state.top_row {
+            state.top_row = row;
+        } else if row >= state.top_row.saturating_add(page) {
+            state.top_row = row.saturating_sub(page.saturating_sub(1));
+        }
+        if let Some(adj) = &state.adjustment {
+            adj.set_value(state.top_row as f64);
+        }
+        drop(state);
+        grid.widget.queue_draw();
+        Ok(count)
+    }
+}
+
 pub fn build_main_window_with_path(
     window: &ApplicationWindow,
     app_state: AppState,
@@ -833,10 +969,24 @@ pub fn build_main_window_with_path(
         .placeholder_text("Go to offset (hex, e.g. 1A2F)")
         .width_chars(24)
         .build();
+    let search_mode_combo = gtk::ComboBoxText::new();
+    search_mode_combo.append(Some("hex"), "HEX");
+    search_mode_combo.append(Some("text"), "Text");
+    search_mode_combo.set_active_id(Some("hex"));
+    search_mode_combo.set_tooltip_text(Some("Search mode: hexadecimal bytes or plain text"));
+
     let search_entry = Entry::builder()
         .placeholder_text("Find hex bytes: 48 65 78")
         .hexpand(true)
         .build();
+    let entry_for_mode = search_entry.clone();
+    search_mode_combo.connect_changed(move |combo| {
+        let text = match combo.active_id().as_deref() {
+            Some("text") => "Find text string",
+            _ => "Find hex bytes: 48 65 78",
+        };
+        entry_for_mode.set_placeholder_text(Some(text));
+    });
     let find_button = Button::with_label("Next");
     let previous_button = Button::with_label("Prev");
     let count_button = Button::with_label("Count");
@@ -857,6 +1007,7 @@ pub fn build_main_window_with_path(
     header.append(&title_label);
     header.append(&goto_entry);
     header.append(&history_combo);
+    header.append(&search_mode_combo);
     header.append(&search_entry);
     header.append(&previous_button);
     header.append(&find_button);
@@ -909,6 +1060,7 @@ pub fn build_main_window_with_path(
         state.cancel_button = Some(cancel_button.clone());
         state.wrap_check = Some(wrap_check.clone());
         state.search_entry = Some(search_entry.clone());
+        state.search_mode_combo = Some(search_mode_combo.clone());
         state.history_combo = Some(history_combo.clone());
     }
 
@@ -1066,15 +1218,16 @@ pub fn build_main_window_with_path(
         let grid = grid_for_search.clone();
         let state = state_for_search.clone();
         let wrap = wrap_for_search.is_active();
-        let query = entry.text();
-        match parse_search_pattern(&query) {
+        let query = entry.text().to_string();
+        let mode = search_mode_from_combo(&state.inner.borrow().search_mode_combo);
+        match parse_search_pattern_for_mode(&query, mode) {
             Ok(pattern) if !pattern.is_empty() => {
                 state.search(pattern, &grid, direction, wrap, false);
                 state.remember_search(&query);
             }
             Ok(_) => {
                 let inner = state.inner.borrow();
-                set_status(&inner, "Enter at least one byte to search");
+                set_status(&inner, "Enter a search value");
             }
             Err(error) => {
                 let inner = state.inner.borrow();
@@ -1091,14 +1244,15 @@ pub fn build_main_window_with_path(
     let state_for_count = app_state.clone();
     let entry_for_count = search_entry.clone();
     count_button.connect_clicked(move |_| {
-        let query = entry_for_count.text();
-        match parse_search_pattern(&query) {
+        let query = entry_for_count.text().to_string();
+        let mode = search_mode_from_combo(&state_for_count.inner.borrow().search_mode_combo);
+        match parse_search_pattern_for_mode(&query, mode) {
             Ok(pattern) if !pattern.is_empty() => {
                 state_for_count.count_matches(pattern, &query, &grid_for_count)
             }
             Ok(_) => {
                 let state = state_for_count.inner.borrow();
-                set_status(&state, "Enter at least one byte to search");
+                set_status(&state, "Enter a search value");
             }
             Err(error) => {
                 let state = state_for_count.inner.borrow();
@@ -1120,9 +1274,10 @@ pub fn build_main_window_with_path(
     let grid_for_activate = grid.clone();
     let state_for_activate = app_state.clone();
     search_entry.connect_activate(move |entry| {
-        let query = entry.text();
+        let query = entry.text().to_string();
         let wrap = wrap_check.is_active();
-        match parse_search_pattern(&query) {
+        let mode = search_mode_from_combo(&state_for_activate.inner.borrow().search_mode_combo);
+        match parse_search_pattern_for_mode(&query, mode) {
             Ok(pattern) if !pattern.is_empty() => {
                 state_for_activate.search(
                     pattern,
@@ -1135,7 +1290,7 @@ pub fn build_main_window_with_path(
             }
             Ok(_) => {
                 let state = state_for_activate.inner.borrow();
-                set_status(&state, "Enter at least one byte to search");
+                set_status(&state, "Enter a search value");
             }
             Err(error) => {
                 let state = state_for_activate.inner.borrow();
@@ -1143,6 +1298,198 @@ pub fn build_main_window_with_path(
             }
         }
     });
+
+    // --- Menu bar (feature 4) ---
+    let menu_model = gio::Menu::new();
+
+    let file_menu = gio::Menu::new();
+    file_menu.append(Some("Open…"), Some("win.open"));
+    file_menu.append(Some("Save"), Some("win.save"));
+    file_menu.append(Some("Quit"), Some("win.quit"));
+    menu_model.append_submenu(Some("File"), &file_menu);
+
+    let edit_menu = gio::Menu::new();
+    edit_menu.append(Some("Undo"), Some("win.undo"));
+    edit_menu.append(Some("Redo"), Some("win.redo"));
+    edit_menu.append(Some("Copy"), Some("hex.copy"));
+    edit_menu.append(Some("Paste"), Some("hex.paste"));
+    edit_menu.append(Some("Find"), Some("win.find"));
+    menu_model.append_submenu(Some("Edit"), &edit_menu);
+
+    let view_menu = gio::Menu::new();
+    view_menu.append(Some("Go to Offset"), Some("win.goto"));
+    menu_model.append_submenu(Some("View"), &view_menu);
+
+    let tools_menu = gio::Menu::new();
+    tools_menu.append(Some("Count Matches"), Some("win.count"));
+    menu_model.append_submenu(Some("Tools"), &tools_menu);
+
+    let help_menu = gio::Menu::new();
+    help_menu.append(Some("About HexForge"), Some("win.about"));
+    menu_model.append_submenu(Some("Help"), &help_menu);
+
+    let menu_bar = gtk::PopoverMenuBar::from_model(Some(&menu_model));
+
+    let act_open = gio::SimpleAction::new("open", None);
+    let w = window.clone();
+    let s = app_state.clone();
+    let g = grid.clone();
+    act_open.connect_activate(move |_, _| {
+        let dirty = s
+            .inner
+            .borrow()
+            .document
+            .as_ref()
+            .is_some_and(|doc| doc.lock().map(|d| d.is_dirty()).unwrap_or(false));
+        if dirty {
+            let prompt = gtk::MessageDialog::builder()
+                .transient_for(&w)
+                .modal(true)
+                .message_type(gtk::MessageType::Warning)
+                .buttons(gtk::ButtonsType::None)
+                .text("Unsaved changes")
+                .secondary_text("Save changes before opening another file?")
+                .build();
+            prompt.add_button("Save", gtk::ResponseType::Accept);
+            prompt.add_button("Discard", gtk::ResponseType::Reject);
+            prompt.add_button("Cancel", gtk::ResponseType::Cancel);
+            let st = s.clone();
+            let gr = g.clone();
+            let ww = w.clone();
+            prompt.connect_response(move |dialog, response| {
+                dialog.close();
+                match response {
+                    gtk::ResponseType::Accept => {
+                        if st.save(&gr).is_ok() { show_open_chooser(&ww, st.clone(), gr.clone()); }
+                    }
+                    gtk::ResponseType::Reject => { show_open_chooser(&ww, st.clone(), gr.clone()); }
+                    _ => {}
+                }
+            });
+            prompt.present();
+        } else {
+            show_open_chooser(&w, s.clone(), g.clone());
+        }
+    });
+    window.add_action(&act_open);
+
+    let act_save = gio::SimpleAction::new("save", None);
+    let s = app_state.clone();
+    let g = grid.clone();
+    act_save.connect_activate(move |_, _| {
+        if let Err(error) = s.save(&g) {
+            let st = s.inner.borrow();
+            set_status(&st, &format!("Save failed: {error}"));
+        }
+    });
+    window.add_action(&act_save);
+
+    let act_quit = gio::SimpleAction::new("quit", None);
+    let w = window.clone();
+    act_quit.connect_activate(move |_, _| { w.close(); });
+    window.add_action(&act_quit);
+
+    let act_undo = gio::SimpleAction::new("undo", None);
+    let s = app_state.clone();
+    let g = grid.clone();
+    act_undo.connect_activate(move |_, _| {
+        if let Err(error) = s.undo(&g) {
+            let st = s.inner.borrow();
+            set_status(&st, &format!("Undo failed: {error}"));
+        }
+    });
+    window.add_action(&act_undo);
+
+    let act_redo = gio::SimpleAction::new("redo", None);
+    let s = app_state.clone();
+    let g = grid.clone();
+    act_redo.connect_activate(move |_, _| {
+        if let Err(error) = s.redo(&g) {
+            let st = s.inner.borrow();
+            set_status(&st, &format!("Redo failed: {error}"));
+        }
+    });
+    window.add_action(&act_redo);
+
+    let act_find = gio::SimpleAction::new("find", None);
+    let entry_focus = search_entry.clone();
+    act_find.connect_activate(move |_, _| { entry_focus.grab_focus(); });
+    window.add_action(&act_find);
+
+    let act_goto = gio::SimpleAction::new("goto", None);
+    let goto_focus = goto_entry.clone();
+    act_goto.connect_activate(move |_, _| { goto_focus.grab_focus(); });
+    window.add_action(&act_goto);
+
+    let act_count = gio::SimpleAction::new("count", None);
+    let s = app_state.clone();
+    let g = grid.clone();
+    let entry_c = search_entry.clone();
+    act_count.connect_activate(move |_, _| {
+        let query = entry_c.text().to_string();
+        let mode = search_mode_from_combo(&s.inner.borrow().search_mode_combo);
+        match parse_search_pattern_for_mode(&query, mode) {
+            Ok(pattern) if !pattern.is_empty() => s.count_matches(pattern, &query, &g),
+            Ok(_) => { let st = s.inner.borrow(); set_status(&st, "Enter a search value"); }
+            Err(error) => { let st = s.inner.borrow(); set_status(&st, &error); }
+        }
+    });
+    window.add_action(&act_count);
+
+    let act_about = gio::SimpleAction::new("about", None);
+    let w = window.clone();
+    act_about.connect_activate(move |_, _| {
+        let dialog = gtk::MessageDialog::builder()
+            .transient_for(&w)
+            .modal(true)
+            .message_type(gtk::MessageType::Info)
+            .buttons(gtk::ButtonsType::Close)
+            .text("HexForge")
+            .secondary_text("A fast Linux hex editor. Overwrite-only v1.")
+            .build();
+        dialog.connect_response(|d, _| d.close());
+        dialog.present();
+    });
+    window.add_action(&act_about);
+
+    // Copy/Paste actions on the grid widget so right-click menu and shortcuts resolve.
+    let act_copy = gio::SimpleAction::new("copy", None);
+    let s = app_state.clone();
+    let gw = grid.widget.clone();
+    act_copy.connect_activate(move |_, _| {
+        match s.copy_selection_to_clipboard(&gw) {
+            Ok(n) => { let st = s.inner.borrow(); set_status(&st, &format!("Copied {n} byte(s) as hex")); }
+            Err(err) => { let st = s.inner.borrow(); set_status(&st, &format!("Copy failed: {err}")); }
+        }
+    });
+    let action_group = gio::SimpleActionGroup::new();
+    action_group.add_action(&act_copy);
+
+    let act_paste = gio::SimpleAction::new("paste", None);
+    let s = app_state.clone();
+    let g = grid.clone();
+    let gw2 = grid.widget.clone();
+    act_paste.connect_activate(move |_, _| {
+        let app_for_paste = s.clone();
+        let grid = g.clone();
+        let clipboard = gw2.clipboard();
+        clipboard.read_text_async(None::<&gio::Cancellable>, move |result| {
+            match result {
+                Ok(Some(text)) => {
+                    if let Err(err) = app_for_paste.paste_hex_overwrite(text.as_str(), &grid) {
+                        let st = app_for_paste.inner.borrow();
+                        set_status(&st, &format!("Paste failed: {err}"));
+                    }
+                }
+                Ok(None) => { let st = app_for_paste.inner.borrow(); set_status(&st, "Clipboard is empty"); }
+                Err(err) => { let st = app_for_paste.inner.borrow(); set_status(&st, &format!("Paste failed: {err}")); }
+            }
+        });
+    });
+    action_group.add_action(&act_paste);
+    grid.widget.insert_action_group("hex", Some(&action_group));
+
+    root.prepend(&menu_bar);
 
     if let Some(path) = initial_file {
         if let Err(error) = app_state.open_path(path, &grid) {
@@ -1205,6 +1552,29 @@ mod m4_search_tests {
     }
 }
 
+fn search_mode_from_combo(combo: &Option<gtk::ComboBoxText>) -> SearchMode {
+    match combo
+        .as_ref()
+        .and_then(|c| c.active_id())
+        .as_deref()
+    {
+        Some("text") => SearchMode::Text,
+        _ => SearchMode::Hex,
+    }
+}
+
+fn parse_search_pattern_for_mode(text: &str, mode: SearchMode) -> Result<SearchPattern, String> {
+    match mode {
+        SearchMode::Hex => parse_search_pattern(text),
+        SearchMode::Text => {
+            if text.is_empty() {
+                return Err("Enter text to search".into());
+            }
+            Ok(SearchPattern::Ascii(text.as_bytes().to_vec()))
+        }
+    }
+}
+
 fn parse_search_pattern(text: &str) -> Result<SearchPattern, String> {
     let text = text.trim();
     if let Some(ascii) = text
@@ -1256,6 +1626,45 @@ fn matches_at(hay: &[u8], at: usize, pattern: &[Option<u8>]) -> bool {
             .iter()
             .enumerate()
             .all(|(i, byte)| byte.is_none_or(|b| hay[at + i] == b))
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::*;
+
+    #[test]
+    fn search_mode_text_treats_input_as_ascii() {
+        assert_eq!(
+            parse_search_pattern_for_mode("Hello", SearchMode::Text).unwrap(),
+            SearchPattern::Ascii(b"Hello".to_vec())
+        );
+        // In text mode, "48 65" is searched as literal text, not hex bytes.
+        assert_eq!(
+            parse_search_pattern_for_mode("48 65", SearchMode::Text).unwrap(),
+            SearchPattern::Ascii(b"48 65".to_vec())
+        );
+        assert!(parse_search_pattern_for_mode("", SearchMode::Text).is_err());
+    }
+
+    #[test]
+    fn search_mode_hex_keeps_hex_parsing() {
+        assert_eq!(
+            parse_search_pattern_for_mode("48 65", SearchMode::Hex).unwrap(),
+            SearchPattern::Bytes(vec![Some(0x48), Some(0x65)])
+        );
+    }
+
+    #[test]
+    fn hex_bytes_round_trip_for_copy_paste() {
+        let bytes = vec![0x00u8, 0x48, 0xFF, 0x0A];
+        let text = format_hex_bytes(&bytes);
+        assert_eq!(text, "00 48 FF 0A");
+        assert_eq!(parse_hex_bytes(&text).unwrap(), bytes);
+        assert_eq!(parse_hex_bytes("0048ff0a").unwrap(), bytes);
+        assert_eq!(parse_hex_bytes("0x00 48 FF 0A").unwrap(), bytes);
+        assert!(parse_hex_bytes("GG").is_err());
+        assert!(parse_hex_bytes("").is_err());
+    }
 }
 
 #[cfg(test)]
@@ -1494,15 +1903,42 @@ mod imp {
 
             let click = gtk::GestureClick::new();
             let weak = widget.downgrade();
-            click.connect_pressed(move |_, _, x, y| {
+            click.connect_pressed(move |gesture, _, x, y| {
                 if let Some(widget) = weak.upgrade() {
                     let state = widget.imp().app_state.borrow().as_ref().cloned();
                     if let Some(state) = state {
-                        super::handle_click(&state, &widget, x as f32, y as f32);
+                        let shift = gesture
+                            .current_event_state()
+                            .contains(gtk::gdk::ModifierType::SHIFT_MASK);
+                        super::handle_click(&state, &widget, x as f32, y as f32, shift);
                     }
                 }
             });
             widget.add_controller(click);
+
+            // Right-click context menu (Copy/Paste) for feature 3.
+            let right_click = gtk::GestureClick::new();
+            right_click.set_button(3);
+            let weak_menu = widget.downgrade();
+            right_click.connect_pressed(move |_gesture, _, x, y| {
+                if let Some(widget) = weak_menu.upgrade() {
+                    let state = widget.imp().app_state.borrow().as_ref().cloned();
+                    if let Some(state) = state {
+                        super::handle_click(&state, &widget, x as f32, y as f32, false);
+                        let menu = gio::Menu::new();
+                        let edit_menu = gio::Menu::new();
+                        edit_menu.append(Some("Copy"), Some("hex.copy"));
+                        edit_menu.append(Some("Paste"), Some("hex.paste"));
+                        menu.append_section(None, &edit_menu);
+                        let pop = gtk::PopoverMenu::from_model(Some(&menu));
+                        pop.set_parent(&widget);
+                        pop.set_has_arrow(false);
+                        pop.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+                        pop.popup();
+                    }
+                }
+            });
+            widget.add_controller(right_click);
             widget
         }
     }
@@ -1602,7 +2038,7 @@ fn grid_metrics(widget: &HexGridWidget) -> GridMetrics {
     )
 }
 
-fn handle_click(app: &AppState, widget: &HexGridWidget, x: f32, y: f32) {
+fn handle_click(app: &AppState, widget: &HexGridWidget, x: f32, y: f32, shift: bool) {
     let mut state = app.inner.borrow_mut();
     if state.file_len == 0 || y < TOP_PAD + ROW_HEIGHT {
         return;
@@ -1611,25 +2047,43 @@ fn handle_click(app: &AppState, widget: &HexGridWidget, x: f32, y: f32) {
     let row = state.top_row.saturating_add(visible_row);
     let metrics = grid_metrics(widget);
     let x = x - LEFT_PAD - GUTTER_WIDTH;
-    let (column, nibble_high) = if x < metrics.ascii_x() {
+    let (column, nibble_high, pane) = if x < metrics.ascii_x() {
         match metrics.hex_hit(x) {
-            Some(hit) => hit,
+            Some((column, nibble_high)) => (column, nibble_high, CaretPane::Hex),
             // Gutter, the separator spaces between byte pairs, and the gap
             // before the ASCII column are not selectable.
             None => return,
         }
     } else {
         match metrics.ascii_hit(x) {
-            Some(column) => (column, true),
+            Some(column) => (column, true, CaretPane::Ascii),
             None => return,
         }
     };
-    state.caret = (row * BYTES_PER_ROW as u64 + column as u64).min(state.file_len - 1);
+    let new_caret = (row * BYTES_PER_ROW as u64 + column as u64).min(state.file_len - 1);
+    if shift {
+        if state.selection_anchor.is_none() {
+            state.selection_anchor = Some(state.caret);
+        }
+    } else {
+        state.selection_anchor = None;
+    }
+    state.caret = new_caret;
     state.nibble_high = nibble_high;
-    set_status(
-        &state,
-        &format!("Offset 0x{:X} ({})", state.caret, state.caret),
-    );
+    state.caret_pane = pane;
+    let sel = selection_range(&state);
+    let status = match sel {
+        Some((a, b)) if a != b => format!(
+            "Offset 0x{:X} ({}) — selection 0x{:X}..0x{:X} ({} bytes)",
+            state.caret,
+            state.caret,
+            a,
+            b,
+            b - a + 1
+        ),
+        _ => format!("Offset 0x{:X} ({})", state.caret, state.caret),
+    };
+    set_status(&state, &status);
     drop(state);
     widget.grab_focus();
     widget.queue_draw();
@@ -1655,6 +2109,7 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
     let cell_color = widget.style_context().color();
     let muted = gtk::gdk::RGBA::new(0.43, 0.46, 0.52, 1.0);
     let selected_bg = gtk::gdk::RGBA::new(0.17, 0.43, 0.79, 0.92);
+    let range_bg = gtk::gdk::RGBA::new(0.17, 0.43, 0.79, 0.35);
     let search_bg = gtk::gdk::RGBA::new(0.96, 0.72, 0.18, 0.32);
     let mut bytes = [0u8; BYTES_PER_ROW];
     let font = mono_font_description();
@@ -1674,6 +2129,7 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
     snapshot.translate(&gtk::graphene::Point::new(LEFT_PAD, TOP_PAD + ROW_HEIGHT));
     snapshot.append_layout(&offset_layout, &muted);
     snapshot.restore();
+    let sel = selection_range(&state);
 
     for visible in 0..visible_rows {
         let row = top.saturating_add(visible);
@@ -1692,11 +2148,35 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
             0
         };
         let y = TOP_PAD + ROW_HEIGHT * (visible as f32 + 2.0);
+        let (band_top, band_height) = row_highlight_band(y);
+
+        // Multi-byte selection highlight (both columns).
+        if let Some((a, b)) = sel {
+            for col in 0..BYTES_PER_ROW {
+                let byte_off = offset + col as u64;
+                if byte_off < a || byte_off > b || byte_off >= file_len {
+                    continue;
+                }
+                let hex_rect = gtk::graphene::Rect::new(
+                    x_hex + metrics.byte_x(col),
+                    band_top,
+                    metrics.byte_width(),
+                    band_height,
+                );
+                snapshot.append_color(&range_bg, &hex_rect);
+                let ascii_rect = gtk::graphene::Rect::new(
+                    x_ascii + col as f32 * metrics.char_width(),
+                    band_top,
+                    metrics.char_width(),
+                    band_height,
+                );
+                snapshot.append_color(&range_bg, &ascii_rect);
+            }
+        }
 
         if let Some(found) = state.highlighter {
             if found / BYTES_PER_ROW as u64 == row {
                 let col = (found % BYTES_PER_ROW as u64) as usize;
-                let (band_top, band_height) = row_highlight_band(y);
                 let rect = gtk::graphene::Rect::new(
                     x_hex + metrics.byte_x(col),
                     band_top,
@@ -1709,19 +2189,27 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
         let caret_row = state.caret / BYTES_PER_ROW as u64;
         let caret_col = (state.caret % BYTES_PER_ROW as u64) as usize;
         if caret_row == row {
-            let nibble_x = if state.nibble_high {
-                0.0
-            } else {
-                metrics.char_width()
-            };
-            let (band_top, band_height) = row_highlight_band(y);
-            let rect = gtk::graphene::Rect::new(
-                x_hex + metrics.byte_x(caret_col) + nibble_x,
-                band_top,
-                metrics.char_width(),
-                band_height,
-            );
-            snapshot.append_color(&selected_bg, &rect);
+            match state.caret_pane {
+                CaretPane::Hex => {
+                    let nibble_x = if state.nibble_high { 0.0 } else { metrics.char_width() };
+                    let rect = gtk::graphene::Rect::new(
+                        x_hex + metrics.byte_x(caret_col) + nibble_x,
+                        band_top,
+                        metrics.char_width(),
+                        band_height,
+                    );
+                    snapshot.append_color(&selected_bg, &rect);
+                }
+                CaretPane::Ascii => {
+                    let rect = gtk::graphene::Rect::new(
+                        x_ascii + caret_col as f32 * metrics.char_width(),
+                        band_top,
+                        metrics.char_width(),
+                        band_height,
+                    );
+                    snapshot.append_color(&selected_bg, &rect);
+                }
+            }
         }
 
         offset_layout.set_text(&format!("{offset:08X}"));
@@ -1774,19 +2262,16 @@ fn handle_key(
     let page_size = page_rows(&state);
     let byte_column = state.caret % BYTES_PER_ROW as u64;
     let row_step = 1u64;
+    let shift = mods.contains(gtk::gdk::ModifierType::SHIFT_MASK);
 
     if mods.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
         match key {
             Key::z | Key::Z => {
                 drop(state);
-                let result = if mods.contains(gtk::gdk::ModifierType::SHIFT_MASK) {
-                    app.redo(&HexGrid {
-                        widget: widget.clone(),
-                    })
+                let result = if shift {
+                    app.redo(&HexGrid { widget: widget.clone() })
                 } else {
-                    app.undo(&HexGrid {
-                        widget: widget.clone(),
-                    })
+                    app.undo(&HexGrid { widget: widget.clone() })
                 };
                 if let Err(error) = result {
                     let state = app.inner.borrow();
@@ -1796,107 +2281,254 @@ fn handle_key(
             }
             Key::y | Key::Y => {
                 drop(state);
-                if let Err(error) = app.redo(&HexGrid {
-                    widget: widget.clone(),
-                }) {
+                if let Err(error) = app.redo(&HexGrid { widget: widget.clone() }) {
                     let state = app.inner.borrow();
                     set_status(&state, &format!("Redo failed: {error}"));
                 }
+                return true;
+            }
+            Key::c | Key::C => {
+                drop(state);
+                match app.copy_selection_to_clipboard(widget) {
+                    Ok(n) => {
+                        let st = app.inner.borrow();
+                        set_status(&st, &format!("Copied {n} byte(s) as hex"));
+                    }
+                    Err(err) => {
+                        let st = app.inner.borrow();
+                        set_status(&st, &format!("Copy failed: {err}"));
+                    }
+                }
+                return true;
+            }
+            Key::v | Key::V => {
+                // Paste is async in GTK4; read clipboard text then overwrite.
+                drop(state);
+                let app_for_paste = app.clone();
+                let grid = HexGrid { widget: widget.clone() };
+                let clipboard = widget.clipboard();
+                clipboard.read_text_async(None::<&gio::Cancellable>, move |result| {
+                    match result {
+                        Ok(Some(text)) => {
+                            if let Err(err) = app_for_paste.paste_hex_overwrite(text.as_str(), &grid) {
+                                let st = app_for_paste.inner.borrow();
+                                set_status(&st, &format!("Paste failed: {err}"));
+                            }
+                        }
+                        Ok(None) => {
+                            let st = app_for_paste.inner.borrow();
+                            set_status(&st, "Clipboard is empty");
+                        }
+                        Err(err) => {
+                            let st = app_for_paste.inner.borrow();
+                            set_status(&st, &format!("Paste failed: {err}"));
+                        }
+                    }
+                });
+                return true;
+            }
+            Key::a | Key::A => {
+                // Select all.
+                state.selection_anchor = Some(0);
+                state.caret = file_len - 1;
+                let (a,b) = (0u64, file_len - 1);
+                set_status(&state, &format!("Selected 0x{a:X}..0x{b:X} ({} bytes)", b-a+1));
+                drop(state);
+                widget.queue_draw();
                 return true;
             }
             _ => {}
         }
     }
 
-    if let Some(value) = key.to_unicode().and_then(|c| c.to_digit(16)) {
-        let document = state.document.clone().expect("file open implies document");
-        let mut document = match document.lock() {
-            Ok(document) => document,
-            Err(_) => {
-                set_status(&state, "Document lock poisoned");
-                return true;
-            }
-        };
-        let before = match document.read_byte(state.caret) {
-            Ok(byte) => byte,
-            Err(error) => {
-                set_status(&state, &format!("Read failed: {error}"));
-                return true;
-            }
-        };
-        let after = if state.nibble_high {
-            (before & 0x0f) | ((value as u8) << 4)
-        } else {
-            (before & 0xf0) | (value as u8)
-        };
-        let offset = state.caret;
-        if let Err(error) = document.apply_edit(offset, before, after) {
-            set_status(&state, &format!("Edit failed: {error}"));
-            return true;
-        }
-        // Release the document lock before touching helpers that lock it again.
-        // `std::sync::Mutex` is not re-entrant, so keeping this guard alive across
-        // `update_edit_actions` deadlocks the GTK main thread on the next keystroke.
-        drop(document);
-        state.nibble_high = !state.nibble_high;
-        if state.nibble_high {
-            state.caret = state.caret.saturating_add(1).min(file_len - 1);
-        }
-        AppState::update_edit_actions(&state);
-        set_status(
-            &state,
-            &format!(
-                "Edited 0x{offset:X}; {} nibble",
-                if state.nibble_high { "high" } else { "low" }
-            ),
-        );
-    } else {
-        match key {
-            Key::Up => {
-                let row = state.caret / BYTES_PER_ROW as u64;
-                state.caret = row.saturating_sub(row_step) * BYTES_PER_ROW as u64 + byte_column;
-            }
-            Key::Down => {
-                let row = state.caret / BYTES_PER_ROW as u64;
-                state.caret =
-                    ((row + row_step) * BYTES_PER_ROW as u64 + byte_column).min(file_len - 1);
-            }
-            Key::Left => {
-                if !state.nibble_high {
-                    state.nibble_high = true;
-                } else if state.caret > 0 {
-                    state.caret -= 1;
-                    state.nibble_high = false;
+    // ASCII pane: printable characters overwrite the whole byte (feature 2).
+    if state.caret_pane == CaretPane::Ascii && !mods.contains(gtk::gdk::ModifierType::CONTROL_MASK) && !mods.contains(gtk::gdk::ModifierType::ALT_MASK) {
+        if let Some(ch) = key.to_unicode() {
+            if (' '..='~').contains(&ch) {
+                let document = state.document.clone().expect("file open implies document");
+                let mut document = match document.lock() {
+                    Ok(document) => document,
+                    Err(_) => {
+                        set_status(&state, "Document lock poisoned");
+                        return true;
+                    }
+                };
+                let before = match document.read_byte(state.caret) {
+                    Ok(byte) => byte,
+                    Err(error) => {
+                        set_status(&state, &format!("Read failed: {error}"));
+                        return true;
+                    }
+                };
+                let after = ch as u8;
+                let offset = state.caret;
+                if let Err(error) = document.apply_edit(offset, before, after) {
+                    set_status(&state, &format!("Edit failed: {error}"));
+                    return true;
                 }
-            }
-            Key::Right => {
-                if state.nibble_high {
-                    state.nibble_high = false;
-                } else {
-                    state.caret = state.caret.saturating_add(1).min(file_len - 1);
-                    state.nibble_high = true;
-                }
-            }
-            Key::Page_Up => {
-                state.caret = state.caret.saturating_sub(page_size * BYTES_PER_ROW as u64)
-            }
-            Key::Page_Down => {
-                state.caret = state
-                    .caret
-                    .saturating_add(page_size * BYTES_PER_ROW as u64)
-                    .min(file_len - 1)
-            }
-            Key::Home => {
-                state.caret = 0;
+                drop(document);
+                state.selection_anchor = None;
+                state.caret = state.caret.saturating_add(1).min(file_len - 1);
                 state.nibble_high = true;
+                AppState::update_edit_actions(&state);
+                set_status(&state, &format!("Edited 0x{offset:X} = '{ch}'"));
+                let row = state.caret / BYTES_PER_ROW as u64;
+                if row < state.top_row {
+                    state.top_row = row;
+                } else if row >= state.top_row.saturating_add(page_size) {
+                    state.top_row = row.saturating_sub(page_size.saturating_sub(1));
+                }
+                if let Some(adj) = &state.adjustment { adj.set_value(state.top_row as f64); }
+                drop(state);
+                widget.queue_draw();
+                return true;
             }
-            Key::End => {
-                state.caret = file_len - 1;
+        }
+    }
+
+    // Hex pane: hex digit edits a nibble.
+    if state.caret_pane == CaretPane::Hex {
+        if let Some(value) = key.to_unicode().and_then(|c| c.to_digit(16)) {
+            if !mods.contains(gtk::gdk::ModifierType::CONTROL_MASK) && !mods.contains(gtk::gdk::ModifierType::ALT_MASK) {
+                let document = state.document.clone().expect("file open implies document");
+                let mut document = match document.lock() {
+                    Ok(document) => document,
+                    Err(_) => {
+                        set_status(&state, "Document lock poisoned");
+                        return true;
+                    }
+                };
+                let before = match document.read_byte(state.caret) {
+                    Ok(byte) => byte,
+                    Err(error) => {
+                        set_status(&state, &format!("Read failed: {error}"));
+                        return true;
+                    }
+                };
+                let after = if state.nibble_high {
+                    (before & 0x0f) | ((value as u8) << 4)
+                } else {
+                    (before & 0xf0) | (value as u8)
+                };
+                let offset = state.caret;
+                if let Err(error) = document.apply_edit(offset, before, after) {
+                    set_status(&state, &format!("Edit failed: {error}"));
+                    return true;
+                }
+                // Release the document lock before touching helpers that lock it again.
+                // `std::sync::Mutex` is not re-entrant, so keeping this guard alive across
+                // `update_edit_actions` deadlocks the GTK main thread on the next keystroke.
+                drop(document);
+                state.selection_anchor = None;
+                state.nibble_high = !state.nibble_high;
+                if state.nibble_high {
+                    state.caret = state.caret.saturating_add(1).min(file_len - 1);
+                }
+                AppState::update_edit_actions(&state);
+                set_status(
+                    &state,
+                    &format!(
+                        "Edited 0x{offset:X}; {} nibble",
+                        if state.nibble_high { "high" } else { "low" }
+                    ),
+                );
+                let row = state.caret / BYTES_PER_ROW as u64;
+                if row < state.top_row { state.top_row = row; }
+                else if row >= state.top_row.saturating_add(page_size) {
+                    state.top_row = row.saturating_sub(page_size.saturating_sub(1));
+                }
+                if let Some(adj) = &state.adjustment { adj.set_value(state.top_row as f64); }
+                drop(state);
+                widget.queue_draw();
+                return true;
+            }
+        }
+    }
+
+    // Navigation (supports Shift to extend selection).
+    let nav = matches!(
+        key,
+        Key::Up
+            | Key::Down
+            | Key::Left
+            | Key::Right
+            | Key::Page_Up
+            | Key::Page_Down
+            | Key::Home
+            | Key::End
+    );
+    if nav {
+        if shift {
+            if state.selection_anchor.is_none() {
+                state.selection_anchor = Some(state.caret);
+            }
+        } else {
+            state.selection_anchor = None;
+        }
+    }
+
+    match key {
+        Key::Up => {
+            let row = state.caret / BYTES_PER_ROW as u64;
+            state.caret = row.saturating_sub(row_step) * BYTES_PER_ROW as u64 + byte_column;
+        }
+        Key::Down => {
+            let row = state.caret / BYTES_PER_ROW as u64;
+            state.caret =
+                ((row + row_step) * BYTES_PER_ROW as u64 + byte_column).min(file_len - 1);
+        }
+        Key::Left => {
+            if state.caret_pane == CaretPane::Ascii {
+                state.caret = state.caret.saturating_sub(1);
+            } else if !state.nibble_high {
+                state.nibble_high = true;
+            } else if state.caret > 0 {
+                state.caret -= 1;
                 state.nibble_high = false;
             }
-            Key::Escape => state.highlighter = None,
-            _ => return false,
         }
+        Key::Right => {
+            if state.caret_pane == CaretPane::Ascii {
+                state.caret = state.caret.saturating_add(1).min(file_len - 1);
+            } else if state.nibble_high {
+                state.nibble_high = false;
+            } else {
+                state.caret = state.caret.saturating_add(1).min(file_len - 1);
+                state.nibble_high = true;
+            }
+        }
+        Key::Page_Up => {
+            state.caret = state.caret.saturating_sub(page_size * BYTES_PER_ROW as u64)
+        }
+        Key::Page_Down => {
+            state.caret = state
+                .caret
+                .saturating_add(page_size * BYTES_PER_ROW as u64)
+                .min(file_len - 1)
+        }
+        Key::Home => {
+            if mods.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+                state.caret = 0;
+            } else {
+                let row = state.caret / BYTES_PER_ROW as u64;
+                state.caret = row * BYTES_PER_ROW as u64;
+            }
+            state.nibble_high = true;
+        }
+        Key::End => {
+            if mods.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+                state.caret = file_len - 1;
+            } else {
+                let row = state.caret / BYTES_PER_ROW as u64;
+                state.caret = ((row + 1) * BYTES_PER_ROW as u64 - 1).min(file_len - 1);
+            }
+            state.nibble_high = false;
+        }
+        Key::Escape => {
+            state.highlighter = None;
+            state.selection_anchor = None;
+        }
+        _ => return false,
     }
     let row = state.caret / BYTES_PER_ROW as u64;
     if row < state.top_row {
@@ -1907,10 +2539,15 @@ fn handle_key(
     if let Some(adj) = &state.adjustment {
         adj.set_value(state.top_row as f64);
     }
-    set_status(
-        &state,
-        &format!("Offset 0x{:X} / {}", state.caret, state.caret),
-    );
+    let sel = selection_range(&state);
+    let status = match sel {
+        Some((a, b)) if a != b => format!(
+            "Offset 0x{:X} ({}) — selection 0x{:X}..0x{:X} ({} bytes)",
+            state.caret, state.caret, a, b, b - a + 1
+        ),
+        _ => format!("Offset 0x{:X} / {}", state.caret, state.caret),
+    };
+    set_status(&state, &status);
     drop(state);
     widget.queue_draw();
     true
