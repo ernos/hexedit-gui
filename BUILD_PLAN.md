@@ -181,14 +181,16 @@ This is the **release verification matrix**, not a claim that those distro tests
 
 **Gate status:** core search and byte-source correctness pass tests; M1 remains in progress pending sparse-file/random-page performance and representative pattern-length benchmarks. Cold storage is not measured. Current host cannot run GTK/Pango benchmarks, so the formatter figure is not a GUI frame-time result.
 
-### M2 — GTK vertical slice (4–7 days)
+### M2 — GTK vertical slice (in progress)
 
-- GTK app opens a file and displays offset/hex/ASCII with virtual scrolling.
-- Key navigation, click-to-place cursor, goto offset, page-up/down, search bar (first-match path), status bar.
-- Headless test with Xvfb + software renderer for smoke/screenshot CI, and one real Wayland/X11 manual pass.
-- Output: first useful binary and screenshot tests.
+- Added `crates/hexgtk` GTK4 application with custom `WidgetImpl::snapshot()` hex grid, Pango layouts, viewport clipping, direct row-based `GtkAdjustment`, and a separate vertical scrollbar.
+- Implemented native file chooser + optional `HEXFORGE_TEST_FILE` fixture path; row offsets and printable ASCII; click-to-place caret; Up/Down/Left/Right, Ctrl+row, Home/End, PageUp/PageDown; hex goto; first-match hex search on a worker thread with cancellation of prior query and stale-generation guard; status/title labels.
+- `cargo check -p hexgtk` succeeds against GTK 4.24.1; `cargo test --workspace` passes (12 core tests + GTK target builds); `cargo clippy --workspace --all-targets -- -D warnings` passes.
+- Search worker runs without touching GTK: returns plain result data on a thread, sends through `std::sync::mpsc`, and a main-loop timer updates GTK state. Generation check suppresses stale results; each new search cancels the previous one.
+- Xvfb startup/file-fixture smoke: final binary remained live through 10s timeout and reported no application errors. `GSK_RENDERER=cairo GTK_A11Y=test` still emitted Mesa DRI3 warning; this is not proof of pure Cairo rendering or screenshot correctness. Screenshot tooling is absent, so no visual review performed.
+- Output: initial runnable binary and source; no screenshot artifact yet.
 
-**Gate:** no per-byte GTK widgets; 60-row view redraw below 16 ms including Pango; page changes don't touch data outside visible pages.
+**Remaining M2 gate:** implement/refine pixel-level rendering verification; visually inspect viewport and interactions; profile 60-row Pango/GSK redraw below 16 ms on supported hardware; ensure scrolling does not touch bytes outside visible rows; add a CI/Xvfb smoke test; run one real Wayland or X11 desktop pass. Custom accessibility role/children are not yet exposed, and the current Pango layouts/row strings are recreated each snapshot rather than ring-cached. Keyboard editing, insert/overwrite, copy/paste, reverse-search, wrap, and dirty-buffer support are outside this first M2 slice.
 
 ### M3 — Editing safety (4–6 days)
 
@@ -264,7 +266,7 @@ M0 is complete; none of these roadmap questions block the v1 implementation.
 
 ## 8. Next action
 
-M0 is complete. M1 is in progress: next add PreadCache/source tests, benchmark sparse-file random page access and representative pattern lengths, and record controlled cold-vs-warm conditions. Then start the GTK vertical slice on an environment with GTK4 development packages; this current host is headless and lacks GTK4 headers.
+M0 is complete. M1 core search/source tests and warm-cache benchmarks have advanced, though cold-storage measurement remains. M2 is in progress: build now succeeds against GTK 4.24.1 and Xvfb fixture startup works, but screenshot/visual review and real-desktop behavior remain unverified. Next implement/test reliable screenshot capture, fix any observed layout/input issues, profile Pango/GSK redraws, then run one real Wayland/X11 pass.
 
 ---
 

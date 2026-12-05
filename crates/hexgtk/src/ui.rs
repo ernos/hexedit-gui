@@ -10,9 +10,8 @@ use gtk::glib;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{
-    Align, ApplicationWindow, Box as GtkBox, Button, Entry, EventControllerKey, FileChooserAction,
-    FileChooserNative, Label, Orientation, PolicyType, ResponseType, ScrolledWindow, Separator,
-    Widget,
+    Align, ApplicationWindow, Box as GtkBox, Button, Entry, FileChooserAction, FileChooserNative,
+    Label, Orientation, PolicyType, ResponseType, ScrolledWindow, Separator, Widget,
 };
 use hexcore::{ByteSource, MmapSource, SearchEngine};
 
@@ -44,7 +43,7 @@ struct DocumentState {
 }
 
 impl AppState {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             inner: Rc::new(RefCell::new(DocumentState {
                 source: None,
@@ -87,7 +86,10 @@ impl AppState {
             if let Some(label) = &state.title_label {
                 label.set_text(&path.display().to_string());
             }
-            set_status(&state, &format!("Opened {} ({})", path.display(), human_size(len)));
+            set_status(
+                &state,
+                &format!("Opened {} ({})", path.display(), human_size(len)),
+            );
         }
         grid.queue_draw();
         Ok(())
@@ -109,7 +111,10 @@ impl AppState {
         if let Some(adj) = &state.adjustment {
             adj.set_value(state.top_row as f64);
         }
-        set_status(&state, &format!("Offset 0x{:X} ({})", state.caret, state.caret));
+        set_status(
+            &state,
+            &format!("Offset 0x{:X} ({})", state.caret, state.caret),
+        );
         drop(state);
         grid.queue_draw();
     }
@@ -130,22 +135,28 @@ impl AppState {
             let cancel = Arc::new(AtomicBool::new(false));
             state.cancel = Some(cancel.clone());
             state.worker_generation = state.worker_generation.wrapping_add(1);
-            (source, state.caret.saturating_add(1), state.worker_generation, cancel)
+            (
+                source,
+                state.caret.saturating_add(1),
+                state.worker_generation,
+                cancel,
+            )
         };
 
         let weak_state = Rc::downgrade(&self.inner);
-        let weak_widget = grid.widget.downgrade();
-        thread::spawn(move || {
-            let engine = SearchEngine::with_threads(2);
-            let result = engine.find_first_source(source.as_ref(), &pattern, from, &cancel);
-            glib::MainContext::default().invoke(move || {
-                let (Some(inner), Some(widget)) = (weak_state.upgrade(), weak_widget.upgrade()) else {
-                    return;
+        let widget = grid.widget.clone();
+        let (sender, receiver) = std::sync::mpsc::channel::<Result<Option<u64>, String>>();
+        glib::timeout_add_local(std::time::Duration::from_millis(8), move || match receiver
+            .try_recv()
+        {
+            Ok(result) => {
+                let Some(inner) = weak_state.upgrade() else {
+                    return glib::ControlFlow::Break;
                 };
                 let state_handle = AppState { inner };
                 let mut state = state_handle.inner.borrow_mut();
                 if generation != state.worker_generation {
-                    return;
+                    return glib::ControlFlow::Break;
                 }
                 match result {
                     Ok(Some(offset)) => {
@@ -164,14 +175,24 @@ impl AppState {
                         set_status(&state, &format!("Found at 0x{offset:X} ({offset})"));
                     }
                     Ok(None) => set_status(&state, "No match after caret"),
-                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    Err(error) if error.contains("cancelled") => {
                         set_status(&state, "Search cancelled")
                     }
                     Err(error) => set_status(&state, &format!("Search error: {error}")),
                 }
                 drop(state);
                 widget.queue_draw();
-            });
+                glib::ControlFlow::Break
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+        });
+        thread::spawn(move || {
+            let engine = SearchEngine::with_threads(2);
+            let result = engine
+                .find_first_source(source.as_ref(), &pattern, from, &cancel)
+                .map_err(|error| error.to_string());
+            let _ = sender.send(result);
         });
     }
 }
@@ -205,7 +226,11 @@ fn set_status(state: &DocumentState, text: &str) {
     }
 }
 
-pub fn build_main_window(window: &ApplicationWindow, app_state: AppState) -> Widget {
+pub fn build_main_window_with_path(
+    window: &ApplicationWindow,
+    app_state: AppState,
+    initial_file: Option<PathBuf>,
+) -> Widget {
     let root = GtkBox::new(Orientation::Vertical, 0);
     root.add_css_class("hexforge-root");
 
@@ -245,7 +270,6 @@ pub fn build_main_window(window: &ApplicationWindow, app_state: AppState) -> Wid
     grid.widget.set_hexpand(true);
     grid.widget.set_vexpand(true);
     grid.widget.set_focusable(true);
-    grid.widget.set_accessible_role(gtk::AccessibleRole::Grid);
 
     let scroll = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
@@ -351,7 +375,9 @@ pub fn build_main_window(window: &ApplicationWindow, app_state: AppState) -> Wid
     let grid_for_activate = grid.clone();
     let state_for_activate = app_state.clone();
     search_entry.connect_activate(move |entry| match parse_hex_pattern(&entry.text()) {
-        Ok(pattern) if !pattern.is_empty() => state_for_activate.find_next(pattern, &grid_for_activate),
+        Ok(pattern) if !pattern.is_empty() => {
+            state_for_activate.find_next(pattern, &grid_for_activate)
+        }
         Ok(_) => {
             let state = state_for_activate.inner.borrow();
             set_status(&state, "Enter at least one byte to search");
@@ -362,12 +388,22 @@ pub fn build_main_window(window: &ApplicationWindow, app_state: AppState) -> Wid
         }
     });
 
+    if let Some(path) = initial_file {
+        if let Err(error) = app_state.open_path(path, &grid) {
+            let state = app_state.inner.borrow();
+            set_status(&state, &format!("Open failed: {error}"));
+        }
+    }
+
     grid.widget.grab_focus();
     root.upcast()
 }
 
 fn parse_hex_pattern(text: &str) -> Result<Vec<u8>, String> {
-    let compact: String = text.chars().filter(|c| !c.is_whitespace() && *c != '_').collect();
+    let compact: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_')
+        .collect();
     if compact.is_empty() {
         return Ok(Vec::new());
     }
@@ -379,36 +415,30 @@ fn parse_hex_pattern(text: &str) -> Result<Vec<u8>, String> {
     }
     (0..compact.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&compact[i..i + 2], 16).map_err(|_| "Invalid hex pattern".into()))
+        .map(|i| {
+            u8::from_str_radix(&compact[i..i + 2], 16).map_err(|_| "Invalid hex pattern".into())
+        })
         .collect()
 }
 
 #[derive(Clone)]
 struct HexGrid {
     widget: HexGridWidget,
-    app_state: AppState,
 }
 
 impl HexGrid {
     fn new(app_state: AppState) -> Self {
-        let widget = HexGridWidget::new(app_state.clone());
-        Self { widget, app_state }
+        let widget = imp::HexGridWidget::create(app_state);
+        Self { widget }
     }
 
     fn queue_draw(&self) {
         self.widget.queue_draw();
     }
-
-    fn downgrade(&self) -> glib::WeakRef<HexGridWidget> {
-        self.widget.downgrade()
-    }
 }
 
 mod imp {
     use super::*;
-    use gtk::graphene;
-    use gtk::subclass::prelude::*;
-
     #[derive(Default)]
     pub struct HexGridWidget {
         pub app_state: RefCell<Option<AppState>>,
@@ -419,14 +449,19 @@ mod imp {
         const NAME: &'static str = "HexForgeGrid";
         type Type = super::HexGridWidget;
         type ParentType = gtk::Widget;
+        type Interfaces = (gtk::Buildable,);
     }
 
     impl ObjectImpl for HexGridWidget {}
 
+    impl gtk::subclass::buildable::BuildableImpl for HexGridWidget {}
+
     impl WidgetImpl for HexGridWidget {
         fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
             match orientation {
-                gtk::Orientation::Horizontal => (920, 920, -1, -1),
+                gtk::Orientation::Horizontal => (980, 980, -1, -1),
+                // The widget is virtual: never make its natural height depend on
+                // file length. Scrolling is in row units through GtkAdjustment.
                 gtk::Orientation::Vertical => (480, 480, -1, -1),
                 _ => unreachable!(),
             }
@@ -438,7 +473,7 @@ mod imp {
             let height = widget.height().max(1) as f32;
             let rect = gtk::graphene::Rect::new(0.0, 0.0, width, height);
             snapshot.push_clip(&rect);
-            let bg = widget.color();
+            let bg = widget.style_context().color();
             snapshot.append_color(&bg, &rect);
 
             let state = self.app_state.borrow();
@@ -450,7 +485,7 @@ mod imp {
     }
 
     impl HexGridWidget {
-        pub fn new(state: AppState) -> super::HexGridWidget {
+        pub fn create(state: AppState) -> super::HexGridWidget {
             let widget: super::HexGridWidget = glib::Object::new();
             *widget.imp().app_state.borrow_mut() = Some(state.clone());
             let keys = gtk::EventControllerKey::new();
@@ -485,7 +520,7 @@ mod imp {
 }
 
 glib::wrapper! {
-    pub struct HexGridWidget(ObjectSubclass<imp::HexGridWidget>) @extends Widget;
+    pub struct HexGridWidget(ObjectSubclass<imp::HexGridWidget>) @extends Widget, @implements gtk::Buildable, gtk::ConstraintTarget;
 }
 
 fn handle_click(app: &AppState, widget: &HexGridWidget, x: f32, y: f32) {
@@ -504,7 +539,10 @@ fn handle_click(app: &AppState, widget: &HexGridWidget, x: f32, y: f32) {
     }
     .min(BYTES_PER_ROW - 1);
     state.caret = (row * BYTES_PER_ROW as u64 + column as u64).min(state.file_len - 1);
-    set_status(&state, &format!("Offset 0x{:X} ({})", state.caret, state.caret));
+    set_status(
+        &state,
+        &format!("Offset 0x{:X} ({})", state.caret, state.caret),
+    );
     drop(state);
     widget.grab_focus();
     widget.queue_draw();
@@ -514,31 +552,31 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
     let state = app.inner.borrow();
     let width = widget.width().max(1) as f32;
     let height = widget.height().max(1) as f32;
-    let visible_rows = ((height - TOP_PAD - ROW_HEIGHT * 2.0).max(0.0) / ROW_HEIGHT).ceil() as u64 + 1;
+    let visible_rows =
+        ((height - TOP_PAD - ROW_HEIGHT * 2.0).max(0.0) / ROW_HEIGHT).ceil() as u64 + 1;
     let source = state.source.clone();
     let top = state.top_row;
     let file_len = state.file_len;
-    let cell_color = widget.color();
+    let cell_color = widget.style_context().color();
     let muted = gtk::gdk::RGBA::new(0.43, 0.46, 0.52, 1.0);
-    let accent = gtk::gdk::RGBA::new(0.12, 0.38, 0.76, 1.0);
     let selected_bg = gtk::gdk::RGBA::new(0.17, 0.43, 0.79, 0.92);
     let search_bg = gtk::gdk::RGBA::new(0.96, 0.72, 0.18, 0.32);
     let mut bytes = [0u8; BYTES_PER_ROW];
-    let mut hex_layout = widget.create_pango_layout(None);
+    let hex_layout = widget.create_pango_layout(None);
     hex_layout.set_font_description(Some(&pango::FontDescription::from_string("Monospace 10")));
-    let mut ascii_layout = widget.create_pango_layout(None);
+    let ascii_layout = widget.create_pango_layout(None);
     ascii_layout.set_font_description(Some(&pango::FontDescription::from_string("Monospace 10")));
-    let mut offset_layout = widget.create_pango_layout(None);
+    let offset_layout = widget.create_pango_layout(None);
     offset_layout.set_font_description(Some(&pango::FontDescription::from_string("Monospace 10")));
 
     let x_hex = LEFT_PAD + GUTTER_WIDTH;
     let x_ascii = x_hex + 16.0 * HEX_CELL_WIDTH + 18.0;
     let header = "Offset     00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F     ASCII";
     offset_layout.set_text(header);
+    snapshot.save();
+    snapshot.translate(&gtk::graphene::Point::new(LEFT_PAD, TOP_PAD + ROW_HEIGHT));
     snapshot.append_layout(&offset_layout, &muted);
-    snapshot.translate(&gtk::graphene::Point::new(LEFT_PAD, TOP_PAD));
-    snapshot.append_layout(&offset_layout, &muted);
-    snapshot.translate(&gtk::graphene::Point::new(-LEFT_PAD, -TOP_PAD));
+    snapshot.restore();
 
     for visible in 0..visible_rows {
         let row = top.saturating_add(visible);
@@ -557,14 +595,24 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
         if let Some(found) = state.highlighter {
             if found / BYTES_PER_ROW as u64 == row {
                 let col = (found % BYTES_PER_ROW as u64) as f32;
-                let rect = gtk::graphene::Rect::new(x_hex + col * HEX_CELL_WIDTH, y - ROW_HEIGHT + 3.0, HEX_CELL_WIDTH, ROW_HEIGHT);
+                let rect = gtk::graphene::Rect::new(
+                    x_hex + col * HEX_CELL_WIDTH,
+                    y - ROW_HEIGHT + 3.0,
+                    HEX_CELL_WIDTH,
+                    ROW_HEIGHT,
+                );
                 snapshot.append_color(&search_bg, &rect);
             }
         }
         let caret_row = state.caret / BYTES_PER_ROW as u64;
         let caret_col = (state.caret % BYTES_PER_ROW as u64) as usize;
         if caret_row == row {
-            let rect = gtk::graphene::Rect::new(x_hex + caret_col as f32 * HEX_CELL_WIDTH, y - ROW_HEIGHT + 3.0, HEX_CELL_WIDTH, ROW_HEIGHT);
+            let rect = gtk::graphene::Rect::new(
+                x_hex + caret_col as f32 * HEX_CELL_WIDTH,
+                y - ROW_HEIGHT + 3.0,
+                HEX_CELL_WIDTH,
+                ROW_HEIGHT,
+            );
             snapshot.append_color(&selected_bg, &rect);
         }
 
@@ -576,12 +624,18 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
 
         let mut hex = String::with_capacity(BYTES_PER_ROW * 3);
         let mut ascii = String::with_capacity(BYTES_PER_ROW);
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
         for (i, byte) in bytes.iter().enumerate() {
             if i > 0 {
                 hex.push(' ');
             }
-            hex.push_str(&format!("{byte:02X}"));
-            ascii.push(if i < valid && (0x20..=0x7e).contains(byte) { *byte as char } else { '.' });
+            hex.push(HEX[(byte >> 4) as usize] as char);
+            hex.push(HEX[(byte & 0x0f) as usize] as char);
+            ascii.push(if i < valid && (0x20..=0x7e).contains(byte) {
+                *byte as char
+            } else {
+                '.'
+            });
         }
         hex_layout.set_text(&hex);
         ascii_layout.set_text(&ascii);
@@ -594,34 +648,44 @@ fn snapshot_hex_grid(widget: &HexGridWidget, snapshot: &gtk::Snapshot, app: &App
         snapshot.translate(&gtk::graphene::Point::new(x_ascii, y));
         snapshot.append_layout(&ascii_layout, &cell_color);
         snapshot.restore();
-
-        if state.highlighter.is_some_and(|o| o / BYTES_PER_ROW as u64 == row) {
-            let hi = bytes[caret_col.min(BYTES_PER_ROW - 1)] >> 4;
-            let _ = (hi, accent);
-        }
     }
     let _ = width;
 }
 
-fn handle_key(app: &AppState, widget: &HexGridWidget, key: Key, mods: gtk::gdk::ModifierType) -> bool {
+fn handle_key(
+    app: &AppState,
+    widget: &HexGridWidget,
+    key: Key,
+    mods: gtk::gdk::ModifierType,
+) -> bool {
     let mut state = app.inner.borrow_mut();
     if state.file_len == 0 {
         return false;
     }
     let file_len = state.file_len;
     let page_size = page_rows(&state);
-    let row_delta = if mods.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
-        BYTES_PER_ROW as u64
-    } else {
-        1
-    };
+    let byte_column = state.caret % BYTES_PER_ROW as u64;
+    let row_step = 1u64;
+    let _ = mods; // Reserved for future nibble/word navigation bindings.
     match key {
-        Key::Up => state.caret = state.caret.saturating_sub(row_delta),
-        Key::Down => state.caret = state.caret.saturating_add(row_delta).min(file_len - 1),
+        Key::Up => {
+            let row = state.caret / BYTES_PER_ROW as u64;
+            state.caret = row.saturating_sub(row_step) * BYTES_PER_ROW as u64 + byte_column;
+        }
+        Key::Down => {
+            let row = state.caret / BYTES_PER_ROW as u64;
+            state.caret = (row + row_step) * BYTES_PER_ROW as u64 + byte_column;
+            state.caret = state.caret.min(file_len - 1);
+        }
         Key::Left => state.caret = state.caret.saturating_sub(1),
         Key::Right => state.caret = state.caret.saturating_add(1).min(file_len - 1),
         Key::Page_Up => state.caret = state.caret.saturating_sub(page_size * BYTES_PER_ROW as u64),
-        Key::Page_Down => state.caret = state.caret.saturating_add(page_size * BYTES_PER_ROW as u64).min(file_len - 1),
+        Key::Page_Down => {
+            state.caret = state
+                .caret
+                .saturating_add(page_size * BYTES_PER_ROW as u64)
+                .min(file_len - 1)
+        }
         Key::Home => state.caret = 0,
         Key::End => state.caret = file_len - 1,
         Key::Escape => state.highlighter = None,
@@ -636,7 +700,10 @@ fn handle_key(app: &AppState, widget: &HexGridWidget, key: Key, mods: gtk::gdk::
     if let Some(adj) = &state.adjustment {
         adj.set_value(state.top_row as f64);
     }
-    set_status(&state, &format!("Offset 0x{:X} / {}", state.caret, state.caret));
+    set_status(
+        &state,
+        &format!("Offset 0x{:X} / {}", state.caret, state.caret),
+    );
     drop(state);
     widget.queue_draw();
     true

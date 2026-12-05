@@ -13,12 +13,17 @@ fn main() -> glib::ExitCode {
 
 fn build_ui(app: &Application) {
     let state = ui::AppState::new();
+    let initial_file = std::env::var_os("HEXFORGE_TEST_FILE").map(Into::into);
     let window = ApplicationWindow::builder()
         .application(app)
         .title("HexForge")
         .default_width(1180)
         .default_height(760)
         .build();
-    window.set_child(Some(&ui::build_main_window(&window, state)));
+    window.set_child(Some(&ui::build_main_window_with_path(
+        &window,
+        state,
+        initial_file,
+    )));
     window.present();
 }
