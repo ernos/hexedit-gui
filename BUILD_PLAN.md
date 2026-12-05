@@ -207,7 +207,10 @@ This is the **release verification matrix**, not a claim that those distro tests
 
 ### M4 — Search and analysis UX (in progress)
 
-- Implemented a tested search parser: hex byte tokens (e.g. `48 65`), `??`/`**` wildcard bytes, and `ascii:`/`ASCII:` text. Invalid tokens, odd hex digits and empty ASCII are rejected with messages.
+- Implemented a tested search parser: hex byte tokens (e.g. `48 65`), compact
+  hex runs split into byte pairs (e.g. `58F5`), `??`/`**` wildcard bytes, and
+  `ascii:`/`ASCII:` text. Invalid tokens, odd hex digits and empty ASCII are
+  rejected with messages.
 - Implemented Previous/Next with direction and optional wrap; Count (bounded to 4096 shown offsets) with per-chunk progress; Cancel (sets the shared atomic and drops stale results via a generation guard); and a search-history `ComboBoxText` capped at 20 entries.
 - Search runs on a worker; progress and results are delivered to the GTK main loop over a channel. Literal-byte Count uses the SIMD streaming `count_all_document`; wildcard/ASCII Count uses a bounded chunked matcher. The UI stays responsive during scans.
 - GTK target has 3 new unit tests (parser, wildcard matching, forward/backward/wrap offsets) plus 20 core tests; all pass, and strict Clippy passes. Xvfb fixture smoke test stays live; Mesa DRI3 warning persists.

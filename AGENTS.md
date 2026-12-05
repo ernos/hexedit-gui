@@ -131,23 +131,10 @@ claim GUI verification from a headless build alone.
 Keep this list current: remove entries when fixed, add entries with enough detail
 to reproduce.
 
-### BUG-1 — compact hexadecimal search rejects `58F5` (space-free input fails)
+### BUG-2 — The space between bytes are selectable
 
 - **Status:** open.
-- **Symptom:** searching for `58F5` reports an invalid token and finds nothing;
-  `58 F5` finds the expected match. Requiring spaces inside a byte sequence is
-  wrong.
-- **Root cause:** `parse_search_pattern` in `crates/hexgtk/src/ui.rs` splits the
-  query on whitespace/`_` and then requires every token to be exactly two hex
-  digits (`token.len() == 2`). A contiguous even-length hex run such as `58F5`
-  (length 4) is rejected instead of being split into the bytes `58` `F5`.
-- **Scope:** parsing only; no scan is started, so this is not a matcher defect.
-- **Fix direction:** accept even-length hex runs of length >= 2 per token and
-  split them into byte pairs. Keep `??` / `**` wildcards and the `ascii:` /
-  `ASCII:` prefix working. Add parser tests for `58F5`, `58F590`, mixed
-  `58F5 90`, odd-length rejection (`58F`), invalid token rejection, and wildcard
-  tokens.
-- **Do not** require spaces between hex bytes.
+- **Symptom:** The empty spaces between hexadecimal bytepairs are selectable. They shouldn't be. The box for selection of a pair of bytes is also a few pixels to small.
 
 ## Future features
 

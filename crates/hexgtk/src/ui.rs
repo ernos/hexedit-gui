@@ -1227,13 +1227,21 @@ fn parse_search_pattern(text: &str) -> Result<SearchPattern, String> {
     for token in tokens {
         if token == "??" || token == "**" {
             bytes.push(None);
-        } else if token.len() == 2 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            bytes.push(Some(
-                u8::from_str_radix(token, 16).map_err(|_| "Invalid hex byte".to_string())?,
-            ));
+        } else if token.len() >= 2
+            && token.len() % 2 == 0
+            && token.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            // Hex digits may be written compactly (`58F5`) or split by spaces
+            // and underscores (`58 F5`); both must yield the same byte run.
+            for pair in token.as_bytes().chunks_exact(2) {
+                let pair = std::str::from_utf8(pair).map_err(|_| "Invalid hex byte".to_string())?;
+                bytes.push(Some(
+                    u8::from_str_radix(pair, 16).map_err(|_| "Invalid hex byte".to_string())?,
+                ));
+            }
         } else {
             return Err(format!(
-                "Invalid byte token '{token}'; use two hex digits or ??"
+                "Invalid byte token '{token}'; use hex pairs like 58F5, `58 F5`, or ??"
             ));
         }
     }
@@ -1272,6 +1280,54 @@ mod search_parser_tests {
         assert!(parse_search_pattern("4").is_err());
         assert!(parse_search_pattern("gg").is_err());
         assert!(parse_search_pattern("ascii:").is_err());
+    }
+
+    // BUG-1: a contiguous even-length hex run is a byte sequence, not an
+    // invalid token. Spaces between bytes stay optional.
+    #[test]
+    fn parses_compact_hex_runs_as_byte_pairs() {
+        assert_eq!(
+            parse_search_pattern("58F5"),
+            Ok(SearchPattern::Bytes(vec![Some(0x58), Some(0xf5)]))
+        );
+        assert_eq!(
+            parse_search_pattern("58F590"),
+            Ok(SearchPattern::Bytes(vec![
+                Some(0x58),
+                Some(0xf5),
+                Some(0x90)
+            ]))
+        );
+        assert_eq!(
+            parse_search_pattern("58F5 90"),
+            Ok(SearchPattern::Bytes(vec![
+                Some(0x58),
+                Some(0xf5),
+                Some(0x90)
+            ]))
+        );
+        assert_eq!(
+            parse_search_pattern("58f5_90"),
+            Ok(SearchPattern::Bytes(vec![
+                Some(0x58),
+                Some(0xf5),
+                Some(0x90)
+            ]))
+        );
+        // Wildcard tokens stay whole-token wildcards.
+        assert_eq!(
+            parse_search_pattern("58F5 ?? **"),
+            Ok(SearchPattern::Bytes(vec![
+                Some(0x58),
+                Some(0xf5),
+                None,
+                None
+            ]))
+        );
+        // Odd-length and non-hex runs remain errors.
+        assert!(parse_search_pattern("58F").is_err());
+        assert!(parse_search_pattern("58F5G").is_err());
+        assert!(parse_search_pattern("F").is_err());
     }
 
     #[test]
