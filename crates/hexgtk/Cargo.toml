@@ -1,5 +1,5 @@
 [package]
-name = "hexgtk"
+name = "hexedit-gui"
 description = "GTK4 vertical slice for the HexForge hex editor"
 version.workspace = true
 edition.workspace = true
@@ -11,7 +11,7 @@ name = "hexforge"
 path = "src/main.rs"
 
 [dependencies]
-hexcore = { path = "../hexcore" }
+hexcore = { package = "hexcore", path = "../hexcore", version = "0.1.0" }
 gtk = { package = "gtk4", version = "0.11", default-features = false }
 glib = "0.22"
 gio = "0.22"
