@@ -1,3 +1,34 @@
+//! Plugin host for HexForge: manifest discovery, JSON line protocol, async process management.
+//!
+//! This module implements the out-of-process plugin system. Plugins are separate executables
+//! (scripts, binaries) that communicate with the host via newline-delimited JSON over stdin/stdout.
+//! The host spawns plugin processes on worker threads and polls responses via `glib::timeout_add_local`.
+//!
+//! # Protocol Overview
+//!
+//! - **Transport**: One JSON object per line on stdin/stdout, UTF-8 encoded.
+//! - **Request/Response**: Host sends requests with `id` and `op`; plugin replies with same `id`.
+//! - **Timeout**: 5 seconds (host kills plugin on timeout).
+//! - **Protocol Version**: Sent as `protocol` field in every request (currently 1).
+//!
+//! # Capabilities
+//!
+//! Plugins declare capabilities in their manifest:
+//! - `inspect` — Show custom fields in the inspector sidebar for the caret/selection.
+//! - `commands` — Contribute user-invokable commands to the plugin menu.
+//! - `transform` — Transform a byte selection (overwrite-only, same length).
+//! - `annotations` — Provide per-byte annotations (comments, labels, bookmarks) for a range.
+//! - `analyze` — Run whole-file or range analysis, return annotations + bookmarks.
+//!
+//! # Plugin Discovery
+//!
+//! Plugins are discovered from (in order):
+//! 1. `$HEXFORGE_PLUGIN_PATH` (colon-separated)
+//! 2. `$XDG_DATA_HOME/hexforge/plugins` (default `~/.local/share/hexforge/plugins`)
+//! 3. `./plugins` (dev convenience, relative to binary)
+//!
+//! Each subdirectory containing a `plugin.toml` is one plugin. The first discovered `id` wins.
+
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -8,142 +39,204 @@ use std::thread;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Current JSON protocol version sent in every request.
 pub const PROTOCOL_VERSION: u64 = 1;
+/// Request timeout in milliseconds; host kills plugin if no response within this window.
 const PLUGIN_RESPONSE_TIMEOUT_MS: u64 = 5000;
 
+/// Manifest parsed from a plugin's `plugin.toml`.
+///
+/// Contains identity, command invocation details, declared capabilities, and filesystem paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginManifest {
+    /// Unique plugin identifier (lowercase, digits, '-', '_').
     pub id: String,
+    /// Human-readable display name.
     pub name: String,
+    /// Plugin version string.
     pub version: String,
+    /// Short description.
     pub description: String,
+    /// Executable to run (e.g., "python3").
     pub command: String,
+    /// Arguments; `{plugin_dir}` is replaced with the plugin directory path.
     pub args: Vec<String>,
+    /// Declared capabilities (sorted, deduplicated).
     pub capabilities: Vec<String>,
+    /// Plugin directory (parent of `plugin.toml`, canonicalized).
     pub dir: PathBuf,
+    /// Path to the manifest file itself (canonicalized).
     pub manifest_path: PathBuf,
 }
 
 impl PluginManifest {
+    /// Returns true if the plugin declares the given capability.
     pub fn has_capability(&self, cap: &str) -> bool {
         self.capabilities.iter().any(|c| c == cap)
     }
 }
 
+/// Descriptor for a user-invokable plugin command (returned by `list_commands`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginCommandInfo {
+    /// Stable command identifier (used in `invoke_command`).
     pub id: String,
+    /// Display name for menus.
     pub name: String,
+    /// Short description shown in tooltips/menus.
     pub description: String,
 }
 
+/// A single inspector field shown in the sidebar (for `inspect` capability).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InspectorField {
+    /// Field label.
     pub label: String,
+    /// Field value (both are plain strings).
     pub value: String,
 }
 
+/// An overwrite edit proposed by a plugin (validated by host before applying).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginEdit {
+    /// File offset (bytes from start).
     pub offset: u64,
+    /// Replacement bytes (must be non-empty).
     pub bytes: Vec<u8>,
 }
 
+/// An annotation attached to a byte range (comments, labels, bookmarks).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginAnnotation {
+    /// Start offset (inclusive).
     pub offset: u64,
+    /// Length in bytes (>= 1).
     pub length: u64,
+    /// Short label (e.g., shown in gutter).
     pub label: String,
+    /// Full comment text.
     pub comment: String,
 }
 
+/// Result of `invoke_command` or `set_annotation`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginInvocationResult {
+    /// Human-readable status message.
     pub message: String,
+    /// Overwrite edits to apply (bounds-checked by host).
     pub edits: Vec<PluginEdit>,
+    /// New/updated annotations.
     pub annotations: Vec<PluginAnnotation>,
+    /// Bookmark offsets (for navigation).
     pub bookmarks: Vec<u64>,
 }
 
+/// Result of `analyze` operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginAnalyzeResult {
+    /// Summary message.
     pub message: String,
+    /// Annotations covering the analyzed range.
     pub annotations: Vec<PluginAnnotation>,
+    /// Bookmark offsets.
     pub bookmarks: Vec<u64>,
 }
 
+/// User plugin settings (persisted): list of disabled plugin IDs.
 #[derive(Clone, Debug, Default)]
 pub struct PluginSettings {
+    /// Plugin IDs that are disabled.
     pub disabled: Vec<String>,
 }
 
 impl PluginSettings {
+    /// Returns true if the given plugin ID is not in the disabled list.
     pub fn is_enabled(&self, id: &str) -> bool {
         !self.disabled.iter().any(|d| d == id)
     }
-
 }
 
 // ---- minimal JSON (no external deps) ----
 
+/// A minimal JSON value type (no external dependencies).
+///
+/// Supports null, bool, integer numbers (i64), strings, arrays, and objects.
+/// Used for the plugin request/response protocol.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JsonValue {
+    /// JSON null.
     Null,
+    /// JSON boolean.
     Bool(bool),
+    /// JSON number (integer only; protocol does not use floats).
     Number(i64),
+    /// JSON string.
     String(String),
+    /// JSON array.
     Array(Vec<JsonValue>),
+    /// JSON object (ordered map for deterministic serialization).
     Object(BTreeMap<String, JsonValue>),
 }
 
 impl JsonValue {
+    /// Returns the inner object map if this is an Object.
     pub fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
         match self {
             JsonValue::Object(m) => Some(m),
             _ => None,
         }
     }
+    /// Returns the inner array if this is an Array.
     pub fn as_array(&self) -> Option<&Vec<JsonValue>> {
         match self {
             JsonValue::Array(v) => Some(v),
             _ => None,
         }
     }
+    /// Returns the inner string if this is a String.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             JsonValue::String(s) => Some(s),
             _ => None,
         }
     }
+    /// Returns the number as u64 if this is a non-negative Number.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             JsonValue::Number(n) if *n >= 0 => Some(*n as u64),
             _ => None,
         }
     }
+    /// Returns the boolean if this is a Bool.
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             JsonValue::Bool(b) => Some(*b),
             _ => None,
         }
     }
+    /// Gets a field from an Object.
     pub fn get(&self, key: &str) -> Option<&JsonValue> {
         self.as_object().and_then(|m| m.get(key))
     }
+    /// Gets a field as &str (Object -> String).
     pub fn get_str(&self, key: &str) -> Option<&str> {
         self.get(key).and_then(|v| v.as_str())
     }
+    /// Gets a field as u64 (Object -> non-negative Number).
     pub fn get_u64(&self, key: &str) -> Option<u64> {
         self.get(key).and_then(|v| v.as_u64())
     }
+    /// Gets a field as bool (Object -> Bool).
     pub fn get_bool(&self, key: &str) -> Option<bool> {
         self.get(key).and_then(|v| v.as_bool())
     }
+    /// Gets a field as &[JsonValue] (Object -> Array).
     pub fn get_array(&self, key: &str) -> Option<&Vec<JsonValue>> {
         self.get(key).and_then(|v| v.as_array())
     }
 }
 
+/// Escapes a string for JSON string literal (quotes, backslashes, control chars, Unicode).
 pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -162,10 +255,12 @@ pub fn json_escape(s: &str) -> String {
     out
 }
 
+/// Wraps a string as a JsonValue::String.
 pub fn json_string(s: &str) -> JsonValue {
     JsonValue::String(s.to_string())
 }
 
+/// Constructs a JsonValue::Object from key-value pairs.
 pub fn json_obj(pairs: Vec<(&str, JsonValue)>) -> JsonValue {
     let mut m = BTreeMap::new();
     for (k, v) in pairs {
@@ -174,6 +269,7 @@ pub fn json_obj(pairs: Vec<(&str, JsonValue)>) -> JsonValue {
     JsonValue::Object(m)
 }
 
+/// Serializes a JsonValue to a compact JSON string (no whitespace).
 pub fn json_serialize(v: &JsonValue) -> String {
     match v {
         JsonValue::Null => "null".to_string(),
@@ -203,6 +299,9 @@ pub fn json_serialize(v: &JsonValue) -> String {
     }
 }
 
+/// Parses a JSON string into a JsonValue.
+///
+/// Returns an error if the input is not valid JSON or has trailing non-whitespace.
 pub fn json_parse(input: &str) -> Result<JsonValue, String> {
     let mut p = JsonParser::new(input);
     let v = p.parse_value()?;
@@ -341,11 +440,13 @@ impl JsonParser {
 
 // ---- minimal TOML manifest parser (subset) ----
 
+/// Internal TOML table representation (subset used for plugin.toml).
 #[derive(Clone, Debug, Default)]
 struct TomlTable {
     values: BTreeMap<String, TomlValue>,
 }
 
+/// Internal TOML value representation (subset).
 #[derive(Clone, Debug)]
 enum TomlValue {
     String(String),
@@ -354,12 +455,14 @@ enum TomlValue {
 }
 
 impl TomlTable {
+    /// Gets a string value from the table.
     fn get_string(&self, key: &str) -> Option<&str> {
         match self.values.get(key) {
             Some(TomlValue::String(s)) => Some(s),
             _ => None,
         }
     }
+    /// Gets an array value from the table.
     fn get_array(&self, key: &str) -> Option<&Vec<String>> {
         match self.values.get(key) {
             Some(TomlValue::Array(v)) => Some(v),
@@ -368,6 +471,9 @@ impl TomlTable {
     }
 }
 
+/// Parses a subset of TOML (sections, key=value, strings, bools, string arrays).
+///
+/// Returns a map of section name -> table. The root section has empty string key.
 fn parse_toml_subset(input: &str) -> Result<BTreeMap<String, TomlTable>, String> {
     let mut sections: BTreeMap<String, TomlTable> = BTreeMap::new();
     let mut current = String::new();
@@ -396,6 +502,7 @@ fn parse_toml_subset(input: &str) -> Result<BTreeMap<String, TomlTable>, String>
     Ok(sections)
 }
 
+/// Parses a single TOML value (string, bool, or array of strings).
 fn parse_toml_value(value: &str) -> Result<TomlValue, String> {
     if value == "true" {
         return Ok(TomlValue::Bool(true));
@@ -425,6 +532,7 @@ fn parse_toml_value(value: &str) -> Result<TomlValue, String> {
     Err(format!("unsupported TOML value: {value}"))
 }
 
+/// Splits a TOML array inner string by commas, respecting quoted strings and escapes.
 fn split_toml_array(inner: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
@@ -460,6 +568,7 @@ fn split_toml_array(inner: &str) -> Vec<String> {
     out
 }
 
+/// Unescapes a TOML string (handles \", \\, \n, \r, \t).
 fn parse_toml_string(s: &str) -> Result<String, String> {
     let mut out = String::new();
     let mut chars = s.chars();
@@ -481,6 +590,10 @@ fn parse_toml_string(s: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// Parses a `plugin.toml` file into a `PluginManifest`.
+///
+/// Reads the file, parses the TOML subset, validates the `id`, merges capabilities
+/// from both the inline array and the `[capabilities]` table, canonicalizes paths.
 pub fn parse_plugin_manifest(path: &Path) -> Result<PluginManifest, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let sections = parse_toml_subset(&text)?;
@@ -529,6 +642,7 @@ pub fn parse_plugin_manifest(path: &Path) -> Result<PluginManifest, String> {
     })
 }
 
+/// Validates a plugin ID: non-empty, only lowercase ASCII letters, digits, '-', '_'.
 fn is_valid_plugin_id(id: &str) -> bool {
     !id.is_empty()
         && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
@@ -536,6 +650,11 @@ fn is_valid_plugin_id(id: &str) -> bool {
 
 // ---- process host ----
 
+/// A running plugin process with stdin/stdout channels and request/response logic.
+///
+/// Spawned on demand by `PluginHandle::call`. Manages a background thread reading
+/// stdout lines into an mpsc channel. Requests are sent with incrementing IDs;
+/// responses are matched by ID. Timeouts kill the child process.
 pub struct PluginProcess {
     child: Child,
     stdin: ChildStdin,
@@ -544,6 +663,10 @@ pub struct PluginProcess {
 }
 
 impl PluginProcess {
+    /// Spawns the plugin process as described by the manifest.
+    ///
+    /// Replaces `{plugin_dir}` in args with the manifest's directory. Sets up
+    /// piped stdin/stdout; stderr is discarded. Starts a background reader thread.
     pub fn spawn(manifest: &PluginManifest) -> Result<Self, String> {
         let mut cmd = Command::new(&manifest.command);
         let args: Vec<OsString> = manifest
@@ -586,6 +709,12 @@ impl PluginProcess {
         })
     }
 
+    /// Sends a request and waits for the matching response (with timeout).
+    ///
+    /// Injects `id` and `protocol` fields into the request object. Serializes to
+    /// a single JSON line, writes to stdin, then polls the stdout channel until
+    /// a response with the same ID arrives or the timeout expires. On timeout or
+    /// disconnect, kills the child and returns an error.
     fn call(&mut self, mut request: JsonValue, timeout: Duration) -> Result<JsonValue, String> {
         let id = self.next_id;
         self.next_id += 1;
@@ -642,6 +771,7 @@ impl Drop for PluginProcess {
     }
 }
 
+/// Extracts an error message from a plugin response if `ok: false`.
 fn response_error(resp: &JsonValue) -> Option<String> {
     if resp.get_bool("ok") == Some(false) {
         return Some(resp.get_str("error").unwrap_or("plugin error").to_string());
@@ -649,31 +779,9 @@ fn response_error(resp: &JsonValue) -> Option<String> {
     None
 }
 
-fn parse_fields(resp: &JsonValue) -> Vec<InspectorField> {
-    resp.get_array("fields")
-        .into_iter()
-        .flatten()
-        .filter_map(|v| {
-            let label = v.get_str("label")?.to_string();
-            let value = v.get_str("value")?.to_string();
-            Some(InspectorField { label, value })
-        })
-        .collect()
-}
-
-fn parse_commands(resp: &JsonValue) -> Vec<PluginCommandInfo> {
-    resp.get_array("commands")
-        .into_iter()
-        .flatten()
-        .filter_map(|v| {
-            let id = v.get_str("id")?.to_string();
-            let name = v.get_str("name").unwrap_or(&id).to_string();
-            let description = v.get_str("description").unwrap_or("").to_string();
-            Some(PluginCommandInfo { id, name, description })
-        })
-        .collect()
-}
-
+/// Parses a hex string (upper/lower case, optional whitespace) into bytes.
+///
+/// Expects an even number of hex digits. Returns error on odd length or invalid chars.
 fn parse_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut chars = s.trim().chars().filter(|c| !c.is_whitespace());
@@ -686,6 +794,7 @@ fn parse_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Encodes bytes as uppercase hex string (no whitespace, no prefix).
 fn encode_hex_bytes(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -696,6 +805,9 @@ fn encode_hex_bytes(bytes: &[u8]) -> String {
     out
 }
 
+/// Parses `edits` array from a response (invoke_command, transform_selection).
+///
+/// Each edit must have `offset` (u64) and `hex` (hex string). Empty byte arrays are skipped.
 fn parse_edits(resp: &JsonValue) -> Result<Vec<PluginEdit>, String> {
     let Some(items) = resp.get_array("edits") else { return Ok(Vec::new()); };
     let mut out = Vec::new();
@@ -711,6 +823,10 @@ fn parse_edits(resp: &JsonValue) -> Result<Vec<PluginEdit>, String> {
     Ok(out)
 }
 
+/// Parses `annotations` array from a response.
+///
+/// Each annotation has `offset` (u64), optional `length` (default 1, min 1),
+/// optional `label` and `comment` strings.
 fn parse_annotations(resp: &JsonValue) -> Vec<PluginAnnotation> {
     resp.get_array("annotations")
         .into_iter()
@@ -718,13 +834,14 @@ fn parse_annotations(resp: &JsonValue) -> Vec<PluginAnnotation> {
         .filter_map(|v| {
             let offset = v.get_u64("offset")?;
             let length = v.get_u64("length").unwrap_or(1).max(1);
-            let label = v.get_str("label").unwrap_or("").to_string();
-            let comment = v.get_str("comment").unwrap_or("").to_string();
+            let label = sanitize_for_gtk(v.get_str("label").unwrap_or(""));
+            let comment = sanitize_for_gtk(v.get_str("comment").unwrap_or(""));
             Some(PluginAnnotation { offset, length, label, comment })
         })
         .collect()
 }
 
+/// Parses a `u64` array from a response by key (e.g., "bookmarks").
 fn parse_u64_list(resp: &JsonValue, key: &str) -> Vec<u64> {
     resp.get_array(key)
         .into_iter()
@@ -733,34 +850,85 @@ fn parse_u64_list(resp: &JsonValue, key: &str) -> Vec<u64> {
         .collect()
 }
 
+/// Sanitize a string for GTK by removing interior null bytes.
+fn sanitize_for_gtk(s: &str) -> String {
+    s.replace('\0', "\\0")
+}
+
+/// Parses an array of `InspectorField` from an `inspect` response.
+fn parse_fields(resp: &JsonValue) -> Vec<InspectorField> {
+    resp.get_array("fields")
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            let label = v.get_str("label")?.to_string();
+            let value = v.get_str("value")?.to_string();
+            Some(InspectorField {
+                label: sanitize_for_gtk(&label),
+                value: sanitize_for_gtk(&value),
+            })
+        })
+        .collect()
+}
+
+/// Parses an array of `PluginCommandInfo` from a `list_commands` response.
+fn parse_commands(resp: &JsonValue) -> Vec<PluginCommandInfo> {
+    resp.get_array("commands")
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            let id = v.get_str("id")?.to_string();
+            let name = v.get_str("name")?.to_string();
+            let description = v.get_str("description")?.to_string();
+            Some(PluginCommandInfo {
+                id: sanitize_for_gtk(&id),
+                name: sanitize_for_gtk(&name),
+                description: sanitize_for_gtk(&description),
+            })
+        })
+        .collect()
+}
+
+/// Parses an `invoke_command` or `set_annotation` response.
+///
+/// Checks `ok: false` first, then extracts message, edits, annotations, bookmarks.
 fn parse_invocation(resp: &JsonValue) -> Result<PluginInvocationResult, String> {
     if let Some(err) = response_error(resp) {
         return Err(err);
     }
     Ok(PluginInvocationResult {
-        message: resp.get_str("message").unwrap_or("ok").to_string(),
+        message: sanitize_for_gtk(resp.get_str("message").unwrap_or("ok")),
         edits: parse_edits(resp)?,
         annotations: parse_annotations(resp),
         bookmarks: parse_u64_list(resp, "bookmarks"),
     })
 }
 
+/// Context passed to `invoke_command` — all selection/file state the plugin might need.
 pub struct PluginCommandContext<'a> {
+    /// The command ID being invoked.
     pub command: &'a str,
+    /// Path to the current file (if any).
     pub file: Option<&'a Path>,
+    /// Current caret offset.
     pub offset: u64,
+    /// File length in bytes.
     pub file_len: u64,
+    /// Current selection as (start, end) inclusive (if any).
     pub selection: Option<(u64, u64)>,
+    /// Selected bytes (if selection exists).
     pub selection_bytes: Option<&'a [u8]>,
+    /// User-provided argument string (for commands that take one).
     pub arg: Option<&'a str>,
 }
 
+/// Parses an `analyze` response.
 fn parse_analyze(resp: &JsonValue) -> Result<PluginAnalyzeResult, String> {
     if let Some(err) = response_error(resp) {
         return Err(err);
     }
     Ok(PluginAnalyzeResult {
-        message: resp.get_str("message").unwrap_or("ok").to_string(),
+        message: sanitize_for_gtk(resp.get_str("message").unwrap_or("ok")),
         annotations: parse_annotations(resp),
         bookmarks: parse_u64_list(resp, "bookmarks"),
     })
@@ -768,9 +936,15 @@ fn parse_analyze(resp: &JsonValue) -> Result<PluginAnalyzeResult, String> {
 
 // ---- manager ----
 
+/// A handle to a discovered plugin (manifest + enabled state + lazy process).
+///
+/// The process is spawned on first use and cached in an `Arc<Mutex<Option<...>>>`.
+/// On error, the process is dropped so the next call retries a fresh spawn.
 #[derive(Clone)]
 pub struct PluginHandle {
+    /// The parsed manifest.
     pub manifest: PluginManifest,
+    /// Whether the plugin is enabled (user setting).
     pub enabled: bool,
     process: Arc<Mutex<Option<PluginProcess>>>,
 }
@@ -784,6 +958,10 @@ impl PluginHandle {
         }
     }
 
+    /// Sends a request to the plugin, spawning the process if needed.
+    ///
+    /// Acquires the process mutex, spawns on first call, sends request with
+    /// the standard 5s timeout. On error, resets the process slot to None.
     fn call(&self, request: JsonValue) -> Result<JsonValue, String> {
         let mut guard = self
             .process
@@ -803,6 +981,9 @@ impl PluginHandle {
         result
     }
 
+    /// Calls the plugin's `inspect` op and returns parsed fields.
+    ///
+    /// Request includes file path, caret offset, file length, and selection range.
     pub fn inspect(
         &self,
         file: Option<&Path>,
@@ -824,6 +1005,7 @@ impl PluginHandle {
         Ok(parse_fields(&resp))
     }
 
+    /// Calls the plugin's `list_commands` op.
     pub fn list_commands(&self) -> Result<Vec<PluginCommandInfo>, String> {
         let resp = self.call(json_obj(vec![("op", json_string("list_commands"))]))?;
         if let Some(err) = response_error(&resp) {
@@ -832,21 +1014,40 @@ impl PluginHandle {
         Ok(parse_commands(&resp))
     }
 
-    pub fn invoke_command(&self, ctx: PluginCommandContext<'_>) -> Result<PluginInvocationResult, String> {
-        let resp = self.call(json_obj(vec![
+    /// Calls the plugin's `invoke_command` op with full context.
+    pub fn invoke_command(
+        &self,
+        ctx: PluginCommandContext<'_>,
+    ) -> Result<PluginInvocationResult, String> {
+        let mut pairs = vec![
             ("op", json_string("invoke_command")),
             ("command", json_string(ctx.command)),
-            ("file", ctx.file.map(|p| json_string(&p.to_string_lossy())).unwrap_or(JsonValue::Null)),
-            ("offset", JsonValue::Number(ctx.offset as i64)),
-            ("file_len", JsonValue::Number(ctx.file_len as i64)),
-            ("selection_start", ctx.selection.map(|(a, _)| JsonValue::Number(a as i64)).unwrap_or(JsonValue::Null)),
-            ("selection_end", ctx.selection.map(|(_, b)| JsonValue::Number(b as i64)).unwrap_or(JsonValue::Null)),
-            ("selection_hex", ctx.selection_bytes.map(|b| json_string(&encode_hex_bytes(b))).unwrap_or(JsonValue::Null)),
-            ("arg", ctx.arg.map(json_string).unwrap_or(JsonValue::Null)),
-        ]))?;
+        ];
+        if let Some(f) = ctx.file {
+            pairs.push(("file", json_string(&f.to_string_lossy())));
+        } else {
+            pairs.push(("file", JsonValue::Null));
+        }
+        pairs.push(("offset", JsonValue::Number(ctx.offset as i64)));
+        pairs.push(("file_len", JsonValue::Number(ctx.file_len as i64)));
+        if let Some((start, end)) = ctx.selection {
+            pairs.push(("selection_start", JsonValue::Number(start as i64)));
+            pairs.push(("selection_end", JsonValue::Number(end as i64)));
+        }
+        if let Some(arg) = ctx.arg {
+            pairs.push(("arg", json_string(arg)));
+        }
+        let resp = self.call(json_obj(pairs))?;
+        if let Some(err) = response_error(&resp) {
+            return Err(err);
+        }
         parse_invocation(&resp)
     }
 
+    /// Calls the plugin's `transform_selection` op (for `transform` capability).
+    ///
+    /// Sends the selected bytes as hex; expects transformed bytes of the same length as hex.
+    /// Host validates length match before applying.
     pub fn transform_selection(
         &self,
         file: Option<&Path>,
@@ -867,6 +1068,10 @@ impl PluginHandle {
         parse_hex_bytes(hex)
     }
 
+    /// Calls the plugin's `analyze` op (for `analyze` capability).
+    ///
+    /// Requests analysis of a range (offset, length) of the file.
+    /// Returns annotations and bookmarks.
     pub fn analyze(
         &self,
         file: Option<&Path>,
@@ -884,6 +1089,9 @@ impl PluginHandle {
         parse_analyze(&resp)
     }
 
+    /// Calls the plugin's `get_annotations` op (for `annotations` capability).
+    ///
+    /// Fetches annotations for the range [start, end] inclusive.
     pub fn get_annotations(
         &self,
         file: Option<&Path>,
@@ -902,6 +1110,9 @@ impl PluginHandle {
         Ok(parse_annotations(&resp))
     }
 
+    /// Calls the plugin's `set_annotation` op (for `annotations` capability).
+    ///
+    /// Adds, updates, or deletes (empty comment) an annotation at a specific offset.
     pub fn set_annotation(
         &self,
         file: Option<&Path>,
@@ -918,16 +1129,27 @@ impl PluginHandle {
     }
 }
 
+/// Manages the collection of discovered plugins.
+///
+/// Created once at startup via `discover()`. Provides filtered iterators
+/// for enabled plugins and capability-based lookups.
 #[derive(Clone)]
 pub struct PluginManager {
+    /// All discovered plugins (enabled + disabled).
     pub plugins: Vec<PluginHandle>,
 }
 
 impl PluginManager {
+    /// Creates an empty manager.
     pub fn new() -> Self {
         Self { plugins: Vec::new() }
     }
 
+    /// Discovers plugins from all search directories.
+    ///
+    /// Scans each directory in `plugin_search_dirs()` for subdirectories
+    /// containing `plugin.toml`. Parses manifests, deduplicates by `id`
+    /// (first discovered wins), applies disabled list from settings.
     pub fn discover(settings: &PluginSettings) -> Self {
         let mut manager = Self::new();
         let mut seen = std::collections::BTreeSet::new();
@@ -964,10 +1186,12 @@ impl PluginManager {
         manager
     }
 
+    /// Returns an iterator over enabled plugins.
     pub fn enabled_plugins(&self) -> impl Iterator<Item = &PluginHandle> {
         self.plugins.iter().filter(|p| p.enabled)
     }
 
+    /// Returns all enabled plugins that declare the given capability.
     pub fn enabled_with_capability(&self, cap: &str) -> Vec<PluginHandle> {
         self.plugins
             .iter()
@@ -976,10 +1200,12 @@ impl PluginManager {
             .collect()
     }
 
+    /// Returns true if any enabled plugin has the `annotations` capability.
     pub fn has_enabled_annotation_plugin(&self) -> bool {
         self.enabled_plugins().any(|p| p.manifest.has_capability("annotations"))
     }
 
+    /// Enables or disables a plugin by ID (runtime toggle; persists via settings).
     pub fn set_enabled(&mut self, id: &str, enabled: bool) {
         for p in &mut self.plugins {
             if p.manifest.id == id {
@@ -995,6 +1221,11 @@ impl Default for PluginManager {
     }
 }
 
+/// Returns the list of directories searched for plugins (in priority order).
+///
+/// 1. `$HEXFORGE_PLUGIN_PATH` (colon-separated, like PATH).
+/// 2. `$XDG_DATA_HOME/hexforge/plugins` (or `~/.local/share/hexforge/plugins`).
+/// 3. `./plugins` (relative to current working directory, for development).
 pub fn plugin_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(path) = std::env::var_os("HEXFORGE_PLUGIN_PATH") {
