@@ -1,0 +1,16 @@
+[package]
+name = "hexcore"
+description = "GUI-independent core of the hex editor: byte sources, page cache, search, row formatting"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+memchr = "2.7"
+memmap2 = "0.9"
+rayon = "1.10"
+
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"
