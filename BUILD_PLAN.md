@@ -3,13 +3,13 @@
 **Working title:** HexForge (placeholder)  
 **Status:** architecture / performance spike  
 **Date:** 2026-12-05  
-**Decisions made with the user:** Rust + GTK4 (gtk-rs); x86_64, modern Linux; WASM plugins via Wasmtime; v1 is read + in-place overwrite + search + plugins; typical files are up to a few hundred MB; first increment is this plan plus a headless performance spike. GTK4 research indicates Ubuntu 22.04 / Debian 12 / RHEL 9 are realistic system-library targets; the user's initial glibc 2.28+ ambition conflicts with the GTK4 base dependencies and needs a choice.
+**M0 support contract (confirmed by the user):** Rust + GTK4 (gtk4-rs), x86_64 only; system-linked GTK4 targets Ubuntu 22.04+, Debian 12+, RHEL 9+, and current Fedora. v1 supports regular files only, with a tested target up to 512 MiB, and in-place overwrite only (no insert/delete). Plugins are deferred to v2; plugin API and installation policy remain open. The initial glibc 2.28+ aspiration is dropped for the system-linked GTK4 target; build against glibc 2.34 or older and test the resulting symbol floor.
 
 ---
 
 ## 1. Product goal and non-negotiables
 
-Build a small, fast, approachable hex editor that opens a few-hundred-MB file without reading it all into RAM, switches/jumps to any page without a perceptible pause, and finds byte/hex/ASCII patterns quickly without freezing the interface. It should install on a broad and explicitly-tested set of Linux desktops, and its plugin system must be safe enough that format parsers cannot corrupt the editor or hang its UI.
+Build a small, fast, approachable hex editor that opens and edits regular files up to the v1 target of 512 MiB without freezing the interface. It should switch/jump to pages quickly and search byte/hex/ASCII patterns responsively. It should install on the explicitly supported GTK4 Linux desktops; plugin safety is a v2 concern because plugin execution is deferred.
 
 ### User-facing v1
 
@@ -17,18 +17,20 @@ Build a small, fast, approachable hex editor that opens a few-hundred-MB file wi
 - Hex + printable-ASCII columns; 16 bytes/row by default, configurable; 64-bit offsets.
 - Scroll, page-up/down, home/end, goto-offset, select/copy bytes, and editable nibble cursor.
 - Search hex byte strings and ASCII/UTF-8 byte sequences (case option for ASCII), next/previous, cancel, and match count where affordable.
-- In-place byte overwrites with undo/redo, save (atomic temp+rename for ordinary files), and an explicit warning/read-only guard for block devices.
+- In-place byte overwrites with undo/redo and save (atomic temp+rename for ordinary files).
 - Bookmarks, status bar, recent files, keyboard shortcuts, dark/light/system theme.
 - Built-in byte inspector (u8/u16/u32/u64, signed/unsigned, endian, float) and simple structure/selection info.
-- Plugin manager, versioned host API, enable/disable, permissions shown before activation.
+- Plugin extension points may be designed, but plugin execution is **deferred to v2**; no Wasmtime runtime or plugin manager is required in the v1 binary.
 
 ### Out of v1
 
-Insert/delete that changes file size; diff/compare; disassembly; carving/recovery workflows; collaborative editing; untrusted plugin auto-install; writing to physical block devices by default. These are candidates for later releases only after the core buffer and journaling model is stable.
+Plugin execution/installation; insert/delete that changes file size; diff/compare; disassembly; carving/recovery workflows; collaborative editing; writing to physical block devices. These are candidates for later releases only after the core buffer and journaling model is stable.
 
 ---
 
 ## 2. Architecture
+
+> **Scope note:** Sections in this architecture explicitly labeled “future v2” are planning notes only. v1 ships without plugin execution and without Wasmtime dependencies.
 
 ```text
 ┌──────────────── GTK4 UI (gtk4-rs) ────────────────┐
@@ -43,18 +45,17 @@ Insert/delete that changes file size; diff/compare; disassembly; carving/recover
 │ row formatter · selection · bookmarks · inspector  │
 └───────────────┬─────────────────────┬──────────────┘
                 │                     │
-        native file I/O       plugin worker pool
-        mmap read mode         Wasmtime, no WASI by default
-        pread + dirty pages    WIT component host API
+        native file I/O       future extension boundary
+        mmap read mode         plugin runtime deferred to v2
+        pread + dirty pages    WIT/core-Wasm decision remains open
 ```
 
 ### Workspace crates
 
 - `hexcore`: document, byte sources, search, formatting, undo and save semantics; no GTK imports.
 - `hexgtk`: GTK4 application, custom virtual hex view, actions, dialogs and accessibility.
-- `hexplugin-api`: WIT definitions and host-side ABI/version negotiation.
-- `hexplugin-host`: Wasmtime configuration, sandbox limits, worker scheduling and plugin discovery.
 - `hex-cli` (optional but useful in CI): validate byte search/patch operations and run performance tests headlessly.
+- Future v2 only: `hexplugin-api` and `hexplugin-host`; choose WIT Component Model versus core-Wasm ABI after a measured data-transfer spike.
 
 ### UI model
 
@@ -62,7 +63,7 @@ Use one GTK4 custom widget (Rust `WidgetImpl::snapshot`) that paints only the vi
 
 Use a `GtkAdjustment` whose value/upper/page size are **row indices**, not absolute pixel positions or byte offsets. `f64` represents the row counts of typical few-hundred-MB files exactly; the bigger risk is widget geometry limits if file size is represented as a giant pixel-height child. Start with a bare `GtkScrollbar` wired to the adjustment; implement `GtkScrollable` later if kinetic scrolling or integration calls for it. Keyboard focus/caret, hit testing, accessible role/children, and selection are part of the custom widget's work, not freebies.
 
-All disk I/O, search, plugin calls, and potentially-large copy/export operations stay off the GTK main thread; UI updates return through the GLib main context. Target GTK 4.0 APIs only (custom snapshot, layout rendering, clipping, adjustment are available since 4.0).
+All disk I/O, search, and potentially-large copy/export operations stay off the GTK main thread; UI updates return through the GLib main context. Target GTK 4.0 APIs only (custom snapshot, layout rendering, clipping, adjustment are available since 4.0). Preserve a clean document-command boundary for v2 extensions, but do not load plugin code in v1.
 
 ### Byte access and edit model
 
@@ -82,41 +83,13 @@ All disk I/O, search, plugin calls, and potentially-large copy/export operations
 - A new keystroke cancels stale scans; a cancellation token is checked at most once per chunk.
 - Search is a worker task, never an action on the GTK UI thread. Debounce input; search hex bytes on Enter (or short debounce), while incremental ASCII search can use first-result mode.
 
-### Plugin model (WASM Component Model)
+### Future v2 extension research (not in v1)
 
-Plugins extend file-type recognition, selection inspection/decoding, named views, commands, and batch transforms. Keep plugins away from the raw filesystem by default.
+Plugin execution, Wasmtime, and plugin installation are deferred to v2. Preserve typed document commands and selection/range abstractions so future extensions can be added without reaching through the GTK view.
 
-**Suggested WIT surface (design sketch, not committed ABI):**
+Research points for v2: the Component Model/WIT offers typed, versionable interfaces and resource handles but component byte passing copies data; core-Wasm can expose a lower-level memory ABI. Benchmark realistic payloads before selecting. If Wasmtime is used, omit WASI by default, provide bounded read-only range access, apply guest resource limits and wall-clock/fuel budgets, run off the GTK thread, and validate all returned edits. Decide manifest, capability prompts, API-version policy, local vs registry install, and signing when v2 is scoped.
 
-```wit
-package hexforge:plugin@1.0.0;
-
-interface host {
-  record byte-range { offset: u64, length: u32 }
-  resource document-view {
-    len: func() -> u64;
-    read: func(offset: u64, max: u32) -> result<list<u8>, io-error>;
-    selection: func() -> option<byte-range>;
-  }
-  record command { id: string, label: string, shortcut: option<string> }
-  record plugin-info { id: string, name: string, version: string, api: string }
-  // Plugin exports are invoked on a worker; results are immutable data/commands.
-}
-```
-
-Rules:
-
-1. No direct file, network, process, or environment access in the default capability set. No WASI filesystem/preopens for inspection plugins.
-2. A read-only document resource exposes bounded, batched reads; one host call per byte/cell is forbidden. Maximum read payload and number of calls per task are configured.
-3. Mutations are explicit host commands returning a proposed patch; the core validates ranges and routes changes through undo. Plugins cannot write around undo.
-4. A plugin manifest declares stable ID, version, API version range, component file hash, requested capabilities, and entry points. Unknown capabilities deny by default.
-5. Do not link WASI by default; no WASI imports means no filesystem/network/environment access unless explicitly exposed by the host. A Wasmtime `Store` limiter should cap each guest linear memory, tables, instances, and stack; app-level limits must also cap host buffers and concurrent plugins. These resource limits do not equal a strict process RSS cap.
-6. Instantiate and call on a worker thread; use epoch interruption for a wall-clock backstop and/or fuel for deterministic work budgets, with bounded output sizes and invocation counts. Keep GTK responsive and show plugin failures without taking down the editor.
-6. Use a background worker pool and bounded result channel; cancellation is per invocation. Never instantiate or execute a guest from the GTK draw callback.
-7. Version host interfaces semantically. Keep `plugin-api@1.x` backwards compatible; newer host APIs coexist until telemetry/opt-in policy supports migration. Don't claim arbitrary old/new Wasmtime component ABI compatibility.
-8. Treat plugins as untrusted code; signing/registry/trust policy can be added later. For v1, local plugin install is explicit and displays permissions.
-
-**Component model vs core modules:** the Component Model/WIT gives typed, versionable interfaces and resource handles; verify its Wasmtime maturity and build footprint before committing. A minimal core-Wasm ABI with one batched `analyze(ptr,len)` call is the fallback if component tooling or package size is unacceptable. WASI is not needed for a no-filesystem plugin.
+References for the future decision are collected in Appendix B; no plugin API is frozen in M0.
 
 ---
 
@@ -133,8 +106,9 @@ Measure on a documented reference machine (4+ core x86_64, NVMe, 16 GiB RAM) and
 | Find first hit within first 4 MiB (warm cache) | < 5 ms p95 | cursor-near hit case |
 | Full scan 256 MiB, 16-byte pattern, warm cache | < 500 ms target, report actual | no-match case, 1/4/8 worker curves |
 | Search cancel after next query | < 50 ms to stop stale UI results | typing while scan is active |
+| Open/edit/save 512 MiB ordinary file | no full-file eager copy; bounded dirty-page memory | RSS + page-cache behavior |
 | Idle resident memory, read-only 256 MiB file | < 100 MiB RSS target | process RSS; mmap RSS counted separately |
-| Plugin call on a 1 MiB selection | < 100 ms typical; bounded timeout | sample plugin, including copying and host-call costs |
+| Deferred plugin call (v2) | Set target after implementation choice | Include runtime startup, host calls, and input/output copies |
 
 Do not use a single “GB/s” number without saying whether the file was in page cache. Benchmark first-hit, full no-match, cold cache (only when responsibly measurable), cancellation, and CPU/thread count. Test on repeated data and a random-ish corpus so the results don't overfit one byte distribution.
 
@@ -142,44 +116,58 @@ Do not use a single “GB/s” number without saying whether the file was in pag
 
 ## 4. Linux compatibility and packaging
 
-The initial request “glibc 2.28+” is not a safe promise for a GTK4 app built on a current distro. GTK4 libraries must exist on the user's system (or be bundled, which is not the normal GTK deployment model), and symbols in the linked GTK runtime have their own floor. Treat distro support as a **tested matrix**, not a glibc integer alone.
+GTK4 is a separately installed native library and isn't present on Ubuntu 20.04 or Debian 11. GTK4 availability, GTK API usage, and glibc symbol floor are separate constraints; support means tested distro images, not merely a low glibc number.
 
-### Recommended first release support statement
+### M0 v1 support contract (frozen)
 
-- x86_64 only; Linux desktop with GTK 4 installed; target Ubuntu 22.04 (GTK 4.6), Debian 12 (GTK 4.8), and RHEL 9/AlmaLinux 9 (GTK 4.12) by restricting calls to GTK 4.0 APIs. Their glibc versions are respectively 2.35, 2.36, and 2.34.
-- Build the primary system-linked binary against a glibc 2.34 sysroot/base (e.g. AlmaLinux 9), then test it on each target. Ubuntu 22.04's GTK 4 package itself declares a libc6 >= 2.34 dependency, so glibc 2.28 is not a realistic system-library floor here.
-- Also produce an AppImage (or equivalent bundled GTK runtime) as an experiment for wider reach; AppImage does not automatically make every GTK/display/font stack portable and must be tested separately.
-- Flatpak is optional, not primary, because sandboxed access to arbitrary binary files and devices can frustrate this use case. If offered, request filesystem access narrowly and document limitations.
-- Native packages: Debian/Ubuntu `.deb`, Fedora/RHEL-family RPM only after packaging demand; otherwise AppImage + tarball are sufficient for v1.
-- Include SHA-256 checksums, signed release artifacts, SBOM, reproducible build recipe, and a portable unpacked tarball.
-- Do not claim ARM64 until CI, a real GTK desktop test, and artifacts exist. Keep code portable and add it as a tested target later.
+- **Architectures:** x86_64 only.
+- **System GTK targets:** Ubuntu 22.04+ (Jammy ships GTK 4.6), Debian 12+ (Bookworm ships GTK 4.8), RHEL 9 / AlmaLinux 9 (GTK 4.12), and current Fedora (verify current/N-1 in release CI). Restrict calls to GTK 4.0 APIs; do not rely on GTK 4.12+ list scrolling or later conveniences.
+- **glibc build floor:** build in a glibc 2.34-or-older environment (AlmaLinux 9 is a candidate) and verify symbol imports with CI. Ubuntu 22.04's GTK4 runtime package declares libc6 >= 2.34. The original 2.28 target is not part of v1's system-linked GTK support promise.
+- **Files:** regular files only; test and promise smooth operation up to 512 MiB. No block devices in v1.
+- **Editing:** overwrite-only; no size-changing insert/delete.
+- **Plugins:** plugin execution deferred to v2; v1 has no Wasmtime dependency. Keep extension seams but do not freeze a plugin ABI yet.
+- **Debian 11 / Ubuntu 20.04:** unsupported for the GTK4 system-linked build. No AppImage promise for these distros in v1.
+- **Packages:** initial release format is tarball + AppImage (AppImage remains a packaging target for supported GTK4 distros, not a way to promise old-distro support). Add `.deb`/RPM if automation is available.
+- Include SHA-256 checksums, signed release artifacts, SBOM, reproducible build recipe, and an unpacked tarball.
+- Do not claim ARM64 until CI, a real GTK desktop test, and artifacts exist.
 
 ### Why GTK4 narrows support
 
-GTK4 is a separately installed native library and isn't present on Ubuntu 20.04 or Debian 11. GTK 4.0 APIs are sufficient for the custom view; package versions confirm GTK 4.6 in Ubuntu 22.04 and GTK 4.8 in Debian 12, while RHEL 9 has GTK 4.12. GTK4 on Ubuntu 22.04 itself declares libc6 >= 2.34. Building against old glibc does not manufacture GTK4 on the user's system.
+GTK4 is a separately installed native library and isn't present on Ubuntu 20.04 or Debian 11; those are explicitly out of the v1 contract. GTK 4.0 APIs are sufficient for the custom view; package versions confirm GTK 4.6 in Ubuntu 22.04 and GTK 4.8 in Debian 12, while RHEL 9 has GTK 4.12. GTK4 on Ubuntu 22.04 itself declares libc6 >= 2.34. Building against old glibc does not manufacture GTK4 on the user's system.
 
-If Ubuntu 20.04/Debian 11 support is a hard requirement, GTK4 should be reconsidered before UI work: options include GTK3 (older distro presence, but legacy toolkit), or a Rust GUI toolkit with a bundled runtime. An AppImage may help but must prove GTK/font/display compatibility, not just glibc compatibility. Source evidence includes [Ubuntu Jammy's GTK4 package](https://packages.ubuntu.com/jammy/libgtk-4-1) and the [GTK Snapshot API docs](https://docs.gtk.org/gtk4/method.Snapshot.append_layout.html).
+If older systems become a future requirement, reconsider GTK3 or a bundled/self-contained toolkit before implementation; an AppImage would need explicit GTK/font/display validation. Source evidence includes [Ubuntu Jammy's GTK4 package](https://packages.ubuntu.com/jammy/libgtk-4-1) and the [GTK Snapshot API docs](https://docs.gtk.org/gtk4/method.Snapshot.append_layout.html).
 
 ### Release matrix
 
 | Tier | Target | Delivery | Validation |
 |---|---|---|---|
-| Primary | Ubuntu 22.04/24.04, Fedora current/N-1, Debian 12 | AppImage + tarball; `.deb`/RPM if automation exists | GUI launch, open/edit/save/search, Wayland + X11 |
-| Secondary | Debian 11 / Rocky or Alma 9 | AppImage (subject to runtime) | launch + smoke test; document missing features |
-| Future | ARM64; older glibc distributions | separate artifacts | only claim after CI + hardware/VM test |
+| Primary | Ubuntu 22.04/24.04, Debian 12, RHEL 9/AlmaLinux 9, Fedora current | AppImage + tarball; `.deb`/RPM if automation exists | GUI launch, open/edit/save/search, Wayland + X11 |
+| Secondary | Fedora N-1; Rocky 9 | same artifacts | launch + smoke test; document missing features |
+| Unsupported v1 | Ubuntu 20.04, Debian 11, ARM64 | none | no compatibility claim |
+| Future | ARM64; older GTK4 via bundled toolkit | separate artifacts | only claim after CI + hardware/VM test |
 
 ---
 
 ## 5. Milestones and gates
 
-### M0 — Resolve support policy (1–2 days)
+### M0 CI matrix (required)
 
-- Confirm whether 2022-era distros are acceptable or whether old GTK3-era systems are mandatory.
-- Confirm target architecture(s), file size ceiling, and whether block devices are in v1.
-- Freeze GTK4 minimum API version and release formats.
-- Output: support contract and distro CI list.
+- Build in AlmaLinux 9 (or equivalent glibc 2.34 sysroot), with gtk4-rs configured for GTK 4.0 API only.
+- Build/runtime smoke on Ubuntu 22.04 and Debian 12; run RHEL 9/AlmaLinux 9 and current Fedora in containers or VMs. Fedora's GTK minor can move, so verify current and N-1 images in release CI rather than pinning a guessed value here.
+- For every image: app starts, opens a 512 MiB sparse fixture, jumps to EOF and back, finds a pattern crossing a chunk boundary, performs a byte overwrite, saves/reopens, and verifies content. Repeat on Wayland and X11 on at least one real desktop environment before release.
+- Check `readelf --version-info` / equivalent on the linked app to confirm no GLIBC symbol requirement newer than the supported base; distro smoke tests remain authoritative.
 
-**Gate:** do not promise a glibc minimum that hasn't been built and tested in a container plus target distro.
+This is the **release verification matrix**, not a claim that those distro tests have already passed.
+
+### M0 — Resolve support policy (complete)
+
+- Confirmed GTK4-era support; Debian 11 and Ubuntu 20.04 are out; minimum targets are Ubuntu 22.04+, Debian 12+, RHEL 9+, and current Fedora.
+- Confirmed x86_64 only; regular files only; test target up to 512 MiB; in-place overwrite only.
+- Confirmed plugins deferred to v2; plugin API and installation/distribution policy remain open for the v2 design.
+- Freeze GTK 4.0 API usage; initial artifacts tarball + AppImage (no old-distro support implied by AppImage).
+- Output: support contract recorded above, plus the CI matrix below.
+
+**Gate:** do not publish binary compatibility until the glibc symbol floor is checked and every listed distro has a successful launch + smoke test.
 
 ### M1 — Core performance spike (2–4 days)
 
@@ -214,13 +202,14 @@ If Ubuntu 20.04/Debian 11 support is a hard requirement, GTK4 should be reconsid
 
 **Gate:** UI remains responsive during full scan on 256 MiB; exact offsets and wrap semantics documented.
 
-### M5 — Plugin host and example (5–8 days)
+### M5 — Plugin host and example (v2, after v1)
 
-- Freeze v1 WIT API; create a sample plugin (e.g. ELF header inspector or endian-aware selection decoder).
-- Host worker pool, permission manifest, memory/fuel/epoch limits, cancellation/timeouts.
-- Test trap, infinite loop, oversized output, invalid patch, panic, unsupported API version, and plugin disable.
+- Decide Component Model/WIT versus core-Wasm ABI using a measured guest data-copy/host-call spike; select a specific pinned Wasmtime release/LTS policy.
+- If WIT is selected, create a sample analyzer and a narrow read-only buffer resource; local plugin install is explicit.
+- Host worker pool, capability manifest, memory/epoch limits, cancellation/timeouts.
+- Test traps, infinite loops, oversized output, invalid patches, unsupported API versions, and disable/recovery behavior.
 
-**Gate:** plugin cannot read filesystem/network without an explicitly added capability; malicious test modules cannot block GTK or corrupt the document.
+**Gate:** plugin cannot access filesystem/network unless a host capability is explicitly granted; malicious modules cannot block GTK or corrupt document state.
 
 ### M6 — Ship (3–5 days)
 
@@ -248,37 +237,39 @@ If Ubuntu 20.04/Debian 11 support is a hard requirement, GTK4 should be reconsid
 
 | Risk | Mitigation / decision needed |
 |---|---|
-| GTK4 minimum distro much newer than “as many Linux versions as possible” | Confirm 2022-era minimum; AppImage can widen reach but must be proven. Reconsider GTK3 or alternate toolkit now, not after UI work. |
+| GTK4 minimum distro is newer than “as many Linux versions as possible” | Explicitly out Ubuntu 20.04/Debian 11 in v1; revisit GTK3 or a bundled toolkit only if older-system demand justifies v2 work. |
 | GTK4 main-thread drawing stalls on text shaping | Custom virtual view, cached Pango layout, fixed monospace geometry; profile on real target hardware. |
 | mmap can SIGBUS if another process truncates the file | Use only for read-only stable ordinary files; switch to pread/dirty overlay for editing; detect metadata change; document external-mutation limitation. |
 | Search reads entire file from storage | Return near-cursor result first; chunked worker scan, progress/cancel; benchmark cold vs warm. |
 | WASM/Wasmtime bundle size and startup costs | Measure minimal configuration; instantiate worker lazily; reuse instances cautiously; use core-Wasm ABI fallback if component runtime is too costly. |
-| Plugin call floods UI with copied bytes | Batch range reads and immutable result structures; no per-byte host calls or per-frame guest calls. |
+| Future plugin calls flood UI or copy excessive data | Keep plugin execution deferred; benchmark batching and bounded reads before v2 API freeze. |
 | Save atomicity differs across filesystems | Save-as + temp/rename for regular files, preserve metadata, verify and recover; block devices deferred. |
-| User assumed older distros than the selected GTK4 stack | Clarify minimum target before M0; test actual GTK packages and glibc floor. |
+| GTK4 system-linked build misses older distros | Support contract excludes Ubuntu 20.04/Debian 11; verify the promised targets in release CI and do not imply AppImage covers older systems. |
 | Current machine is headless and lacks GTK4 dev files/sudo | Core benchmark can run here; GUI build needs another CI runner/dev machine or a user-managed GTK SDK environment. Don't claim GUI verified based on this host. |
 
-### Decisions still needed (ask before M0)
+### Future roadmap questions
 
-1. Is Ubuntu 22.04 / Debian 12 / Fedora 40-class support acceptable, or must older GTK3-era distros be supported?
-2. Which architecture(s) in v1: x86_64 only, or ARM64 too?
-3. Is editing block devices a requirement, or should v1 explicitly be ordinary files only?
-4. Is insert/delete/resize needed in v1, despite the current overwrite-only scope?
-5. Should WASM plugins be downloadable from a registry, or local files only for the first release?
+1. Should a future release explore Ubuntu 20.04 / Debian 11 support through GTK3 or a bundled/self-contained toolkit?
+2. Should a future release add ARM64?
+3. Is read-only block-device inspection worth adding in a later release?
+4. Should v2 add insert/delete/resize, or remain overwrite-only?
+5. Plugin API choice is intentionally deferred; when v2 is scoped, choose WIT Component Model vs core-Wasm ABI and local-only vs registry distribution.
+
+M0 is complete; none of these roadmap questions block the v1 implementation.
 
 ---
 
 ## 8. Next action
 
-Run the headless `hexcore` tests and benchmark, fix correctness/performance defects, and record actual results. In parallel, settle the GTK distro floor and measure Wasmtime plugin costs against a sample component. Only after the benchmark gate passes should the GTK vertical slice begin.
+M0 is complete. Begin M1: harden the core byte-source/search correctness tests, fix per-engine worker configuration, benchmark 512 MiB sparse and random-ish fixtures across representative patterns, and record warm/cold storage conditions. Then start the GTK vertical slice on an environment with GTK4 development packages; this current host is headless and lacks GTK4 headers.
 
 ---
 
 ## Appendix A — Initial spike files
 
 - `crates/hexcore/src/buffer.rs`: mmap read source + bounded 64 KiB pread page cache.
-- `crates/hexcore/src/search.rs`: SIMD byte search, chunk-boundary handling, cancellation, parallel scan.
-- `crates/hexcore/src/format.rs`: reusable row formatter.
+- `crates/hexcore/src/search.rs`: SIMD byte search, chunk-boundary handling, cancellation, and parallel first-hit/find-all scans (count semantics are currently sequential).
+- `crates/hexcore/src/format.rs`: reusable row formatter and regression tests.
 - `crates/hexcore/src/bin/bench.rs`: random row formatting, viewport formatting, and basic search microbenchmark.
 
 The initial spike is exploratory, not production-ready. Review correctness and edge cases before relying on its numbers. Its synthetic uniform data and warm mmap do not represent cold storage or arbitrary search workloads.
